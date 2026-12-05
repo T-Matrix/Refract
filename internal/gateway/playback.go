@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -30,7 +31,7 @@ const (
 	playbackHistoryMaxRows     = 2000
 	playbackPeekBodyLimit      = 32 << 10
 	playbackKickBlockTTL       = 60 * time.Second
-	playbackRedirectTTL        = 30 * time.Minute
+	playbackRedirectTTL        = 2 * time.Hour
 	playbackRedirectCacheLimit = 4096
 )
 
@@ -66,6 +67,8 @@ type playbackSessionSnapshot struct {
 	NodeID         string `json:"node_id,omitempty"`
 	NodeName       string `json:"node_name,omitempty"`
 	UserName       string `json:"user_name,omitempty"`
+	UserID         string `json:"user_id,omitempty"`
+	TokenHash      string `json:"token_hash,omitempty"`
 	ClientIP       string `json:"client_ip"`
 	Location       string `json:"location,omitempty"`
 	ClientName     string `json:"client_name,omitempty"`
@@ -131,10 +134,12 @@ type playbackSummary struct {
 }
 
 type playbackSessionEntry struct {
-	key            string
-	userName       string
-	userID         string
-	clientIP       string
+	key             string
+	ingressDomainID string
+	userName        string
+	userID          string
+	tokenHash       string
+	clientIP        string
 	clientName     string
 	deviceName     string
 	deviceID       string
@@ -162,32 +167,36 @@ type playbackSessionEntry struct {
 }
 
 type playbackRequestMeta struct {
-	ClientIP      string
-	DeviceID      string
-	DeviceName    string
-	ClientName    string
-	UpstreamHost  string
+	ClientIP        string
+	DeviceID        string
+	DeviceName      string
+	ClientName      string
+	IngressDomainID string
+	UpstreamHost    string
 	Scheme        string
 	Path          string
 	RawQuery      string
-	Token         string
-	TokenHash     string
-	UserID        string
-	DialAddresses []string
-	Flow          *connectionFlow
+	Token               string
+	TokenHash           string
+	UserID              string
+	DialAddresses       []string
+	UpstreamInsecureTLS bool
+	UpstreamBasePath    string
+	Flow                *connectionFlow
 }
 
 type playbackRedirectBinding struct {
-	clientIP     string
-	upstreamHost string
-	itemID       string
-	deviceID     string
-	deviceName   string
-	clientName   string
-	token        string
-	tokenHash    string
-	userID       string
-	expiresAt    time.Time
+	clientIP        string
+	ingressDomainID string
+	upstreamHost    string
+	itemID          string
+	deviceID        string
+	deviceName      string
+	clientName      string
+	token           string
+	tokenHash       string
+	userID          string
+	expiresAt       time.Time
 }
 
 type playbackTracker struct {
@@ -204,6 +213,7 @@ type playbackTracker struct {
 	redirects     map[string]playbackRedirectBinding
 	kicked        map[string]time.Time // temporary cooldown blocks for terminated playback sessions/streams
 	lookups       map[string]time.Time // negative / inflight cache for background item fetches
+	userBans      []compiledPlaybackUserBan
 	fetchSem      chan struct{}
 }
 
@@ -350,8 +360,77 @@ func isEmbyPlayingReportPath(p string) (action string, ok bool) {
 	}
 }
 
+var playbackTwoLevelSuffixes = map[string]struct{}{
+	"co.uk": {}, "org.uk": {}, "ac.uk": {},
+	"com.cn": {}, "net.cn": {}, "org.cn": {}, "gov.cn": {},
+	"com.hk": {}, "com.tw": {}, "com.au": {},
+	"co.jp": {}, "co.kr": {}, "com.sg": {}, "com.br": {},
+	"eu.org": {}, "us.kg": {},
+	"workers.dev": {}, "pages.dev": {}, "netlify.app": {}, "vercel.app": {},
+	"cloudfront.net": {}, "amazonaws.com": {}, "azurewebsites.net": {},
+	"aliyuncs.com": {}, "myqcloud.com": {}, "github.io": {},
+}
+
+func normalizePlaybackHost(scheme, host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return ""
+	}
+	s := strings.ToLower(strings.TrimSpace(scheme))
+	if parsedHost, port, err := net.SplitHostPort(h); err == nil {
+		if (port == "443" && (s == "" || s == "https")) || (port == "80" && (s == "" || s == "http")) {
+			if strings.Contains(parsedHost, ":") {
+				return "[" + parsedHost + "]"
+			}
+			return parsedHost
+		}
+	}
+	return h
+}
+
+func samePlaybackHost(a, b string) bool {
+	na := normalizePlaybackHost("", a)
+	nb := normalizePlaybackHost("", b)
+	return na != "" && na == nb
+}
+
+func playbackParentDomain(host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return ""
+	}
+	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
+		h = parsedHost
+	}
+	h = strings.TrimSuffix(strings.Trim(h, "[]"), ".")
+	if h == "" || net.ParseIP(h) != nil {
+		return ""
+	}
+	labels := strings.Split(h, ".")
+	if len(labels) < 2 {
+		return ""
+	}
+	lastTwo := labels[len(labels)-2] + "." + labels[len(labels)-1]
+	if _, ok := playbackTwoLevelSuffixes[lastTwo]; ok {
+		if len(labels) < 3 {
+			return ""
+		}
+		return labels[len(labels)-3] + "." + lastTwo
+	}
+	return lastTwo
+}
+
+func sharesParentDomain(hostA, hostB string) bool {
+	if samePlaybackHost(hostA, hostB) {
+		return false
+	}
+	pa := playbackParentDomain(hostA)
+	pb := playbackParentDomain(hostB)
+	return pa != "" && pa == pb
+}
+
 func playbackCacheKey(host, id string) string {
-	return strings.ToLower(strings.TrimSpace(host)) + "|" + strings.TrimSpace(id)
+	return normalizePlaybackHost("", host) + "|" + strings.TrimSpace(id)
 }
 
 func (p *playbackTracker) resolveUserNameLocked(host, userID, tokenHash, deviceID string) string {
@@ -477,7 +556,7 @@ func (p *playbackTracker) upsertItemLocked(host string, item cachedMediaItem) {
 
 	// Propagate newly discovered metadata onto any live session watching this ItemID.
 	for _, sess := range p.sessions {
-		if strings.EqualFold(sess.upstreamHost, host) && sess.itemID == item.ItemID {
+		if samePlaybackHost(sess.upstreamHost, host) && sess.itemID == item.ItemID {
 			applyItemToSession(sess, merged)
 		}
 	}
@@ -549,23 +628,29 @@ func formatPlaybackFlowDisplay(sess *playbackSessionEntry) (title, sub string) {
 	return truncateRunes(title, 120), truncateRunes(sub, 120)
 }
 
+const playbackDeviceSessionKeyPrefix = "dev"
+
 func sanitizeSessionKeyPart(v string) string {
 	return strings.ReplaceAll(strings.TrimSpace(v), "|", "_")
 }
 
 func (p *playbackTracker) sessionKeyFor(meta playbackRequestMeta, itemID string) string {
-	identity := sanitizeSessionKeyPart(meta.DeviceID)
-	if identity == "" {
-		identity = strings.ToLower(sanitizeSessionKeyPart(meta.ClientName))
+	host := sanitizeSessionKeyPart(normalizePlaybackHost(meta.Scheme, meta.UpstreamHost))
+	item := sanitizeSessionKeyPart(itemID)
+	if devID := sanitizeSessionKeyPart(meta.DeviceID); devID != "" {
+		// Scope by DeviceID rather than ClientIP so mobile/CGNAT multi-IP egress
+		// keeps video stream flows and playing progress reports in one session.
+		return fmt.Sprintf("%s|%s|%s|%s", playbackDeviceSessionKeyPrefix, devID, host, item)
 	}
+	identity := strings.ToLower(sanitizeSessionKeyPart(meta.ClientName))
 	if identity == "" {
 		identity = "generic"
 	}
 	return fmt.Sprintf("%s|%s|%s|%s",
 		normalizeTelemetryClientIP(meta.ClientIP),
 		identity,
-		strings.ToLower(sanitizeSessionKeyPart(meta.UpstreamHost)),
-		sanitizeSessionKeyPart(itemID),
+		host,
+		item,
 	)
 }
 
@@ -616,8 +701,17 @@ func mergePlaybackSessionsLocked(p *playbackTracker, dst, src *playbackSessionEn
 	if dst.userName == "" && src.userName != "" {
 		dst.userName = src.userName
 	}
+	if dst.ingressDomainID == "" && src.ingressDomainID != "" {
+		dst.ingressDomainID = src.ingressDomainID
+	}
 	if dst.userID == "" && src.userID != "" {
 		dst.userID = src.userID
+	}
+	if dst.tokenHash == "" && src.tokenHash != "" {
+		dst.tokenHash = src.tokenHash
+	}
+	if dst.clientIP == "" && src.clientIP != "" {
+		dst.clientIP = src.clientIP
 	}
 	if dst.clientName == "" && src.clientName != "" {
 		dst.clientName = src.clientName
@@ -691,7 +785,7 @@ func (p *playbackTracker) findCompatibleSessionLocked(normIP, upstreamHost, item
 		if s == nil || s.stopped || now.Sub(s.lastSeenAt) > 15*time.Minute {
 			continue
 		}
-		if normalizeTelemetryClientIP(s.clientIP) != normIP || !strings.EqualFold(s.upstreamHost, upstreamHost) || s.itemID != itemID {
+		if normalizeTelemetryClientIP(s.clientIP) != normIP || !samePlaybackHost(s.upstreamHost, upstreamHost) || s.itemID != itemID {
 			continue
 		}
 		if !playbackClientsCompatible(s.clientName, clientName) {
@@ -753,7 +847,7 @@ func (p *playbackTracker) getOrCreateSessionLocked(meta playbackRequestMeta, ite
 			if s.deviceID != "" {
 				continue
 			}
-			if normalizeTelemetryClientIP(s.clientIP) != normIP || !strings.EqualFold(s.upstreamHost, meta.UpstreamHost) || s.itemID != itemID {
+			if normalizeTelemetryClientIP(s.clientIP) != normIP || !samePlaybackHost(s.upstreamHost, meta.UpstreamHost) || s.itemID != itemID {
 				continue
 			}
 			if !playbackClientsCompatible(s.clientName, meta.ClientName) {
@@ -809,20 +903,27 @@ func (p *playbackTracker) getOrCreateSessionLocked(meta playbackRequestMeta, ite
 			}
 		}
 		sess = &playbackSessionEntry{
-			key:          key,
-			clientIP:     normIP,
-			clientName:   truncateRunes(strings.TrimSpace(meta.ClientName), 80),
-			deviceName:   truncateRunes(strings.TrimSpace(meta.DeviceName), 80),
-			deviceID:     truncateRunes(strings.TrimSpace(meta.DeviceID), 128),
-			upstreamHost: strings.TrimSpace(meta.UpstreamHost),
-			itemID:       strings.TrimSpace(itemID),
-			flows:        make(map[string]*connectionFlow),
-			startedAt:    now,
-			lastSeenAt:   now,
+			key:             key,
+			ingressDomainID: strings.TrimSpace(meta.IngressDomainID),
+			clientIP:        normIP,
+			clientName:      truncateRunes(strings.TrimSpace(meta.ClientName), 80),
+			deviceName:      truncateRunes(strings.TrimSpace(meta.DeviceName), 80),
+			deviceID:        truncateRunes(strings.TrimSpace(meta.DeviceID), 128),
+			upstreamHost:    strings.TrimSpace(meta.UpstreamHost),
+			itemID:          strings.TrimSpace(itemID),
+			flows:           make(map[string]*connectionFlow),
+			startedAt:       now,
+			lastSeenAt:      now,
 		}
 		p.sessions[key] = sess
 	}
 	sess.lastSeenAt = now
+	if domID := strings.TrimSpace(meta.IngressDomainID); domID != "" {
+		sess.ingressDomainID = domID
+	}
+	if normIP != "" && (sess.clientIP == "" || meta.Flow != nil || len(sess.flows) == 0) {
+		sess.clientIP = normIP
+	}
 	if sess.clientName == "" && meta.ClientName != "" {
 		sess.clientName = truncateRunes(strings.TrimSpace(meta.ClientName), 80)
 	}
@@ -831,6 +932,9 @@ func (p *playbackTracker) getOrCreateSessionLocked(meta playbackRequestMeta, ite
 	}
 	if sess.userID == "" && meta.UserID != "" {
 		sess.userID = meta.UserID
+	}
+	if sess.tokenHash == "" && meta.TokenHash != "" {
+		sess.tokenHash = meta.TokenHash
 	}
 	if user := p.resolveUserNameLocked(meta.UpstreamHost, meta.UserID, meta.TokenHash, meta.DeviceID); user != "" {
 		sess.userName = user
@@ -847,7 +951,7 @@ func (p *playbackTracker) getOrCreateSessionLocked(meta playbackRequestMeta, ite
 func playbackStreamBlockKey(clientIP, upstreamHost, itemID string) string {
 	return fmt.Sprintf("stream|%s|%s|%s",
 		normalizeTelemetryClientIP(clientIP),
-		strings.ToLower(strings.TrimSpace(upstreamHost)),
+		normalizePlaybackHost("", upstreamHost),
 		strings.TrimSpace(itemID),
 	)
 }
@@ -876,27 +980,52 @@ func (p *playbackTracker) isBlockedLocked(sessionKey, clientIP, upstreamHost, it
 	return false
 }
 
-func redirectExactKey(clientIP, host, escapedPath, rawQuery string) string {
+func redirectExactKey(clientIP, scheme, host, escapedPath, rawQuery string) string {
 	normPath := strings.TrimSpace(escapedPath)
 	if normPath == "" {
 		normPath = "/"
 	}
 	return fmt.Sprintf("exact|%s|%s|%s|%s",
 		normalizeTelemetryClientIP(clientIP),
-		strings.ToLower(strings.TrimSpace(host)),
+		normalizePlaybackHost(scheme, host),
 		normPath,
 		strings.TrimSpace(rawQuery),
 	)
 }
 
-func redirectPathKey(clientIP, host, escapedPath string) string {
+func redirectPathKey(clientIP, scheme, host, escapedPath string) string {
 	normPath := strings.TrimSpace(escapedPath)
 	if normPath == "" {
 		normPath = "/"
 	}
 	return fmt.Sprintf("path|%s|%s|%s",
 		normalizeTelemetryClientIP(clientIP),
-		strings.ToLower(strings.TrimSpace(host)),
+		normalizePlaybackHost(scheme, host),
+		normPath,
+	)
+}
+
+func redirectDeviceExactKey(deviceID, scheme, host, escapedPath, rawQuery string) string {
+	normPath := strings.TrimSpace(escapedPath)
+	if normPath == "" {
+		normPath = "/"
+	}
+	return fmt.Sprintf("devexact|%s|%s|%s|%s",
+		sanitizeSessionKeyPart(deviceID),
+		normalizePlaybackHost(scheme, host),
+		normPath,
+		strings.TrimSpace(rawQuery),
+	)
+}
+
+func redirectDevicePathKey(deviceID, scheme, host, escapedPath string) string {
+	normPath := strings.TrimSpace(escapedPath)
+	if normPath == "" {
+		normPath = "/"
+	}
+	return fmt.Sprintf("devpath|%s|%s|%s",
+		sanitizeSessionKeyPart(deviceID),
+		normalizePlaybackHost(scheme, host),
 		normPath,
 	)
 }
@@ -931,42 +1060,64 @@ func (p *playbackTracker) rememberRedirectLocked(meta playbackRequestMeta, dest 
 		}
 	}
 	binding := playbackRedirectBinding{
-		clientIP:     normalizeTelemetryClientIP(meta.ClientIP),
-		upstreamHost: strings.TrimSpace(meta.UpstreamHost),
-		itemID:       strings.TrimSpace(itemID),
-		deviceID:     strings.TrimSpace(meta.DeviceID),
-		deviceName:   strings.TrimSpace(meta.DeviceName),
-		clientName:   strings.TrimSpace(meta.ClientName),
-		token:        meta.Token,
-		tokenHash:    meta.TokenHash,
-		userID:       strings.TrimSpace(meta.UserID),
-		expiresAt:    now.Add(playbackRedirectTTL),
+		clientIP:        normalizeTelemetryClientIP(meta.ClientIP),
+		ingressDomainID: strings.TrimSpace(meta.IngressDomainID),
+		upstreamHost:    strings.TrimSpace(meta.UpstreamHost),
+		itemID:          strings.TrimSpace(itemID),
+		deviceID:        strings.TrimSpace(meta.DeviceID),
+		deviceName:      strings.TrimSpace(meta.DeviceName),
+		clientName:      strings.TrimSpace(meta.ClientName),
+		token:           meta.Token,
+		tokenHash:       meta.TokenHash,
+		userID:          strings.TrimSpace(meta.UserID),
+		expiresAt:       now.Add(playbackRedirectTTL),
 	}
 	destPath := dest.EscapedPath()
-	p.redirects[redirectExactKey(meta.ClientIP, dest.Host, destPath, dest.RawQuery)] = binding
+	p.redirects[redirectExactKey(meta.ClientIP, dest.Scheme, dest.Host, destPath, dest.RawQuery)] = binding
 	if destPath != "" && destPath != "/" {
-		p.redirects[redirectPathKey(meta.ClientIP, dest.Host, destPath)] = binding
+		p.redirects[redirectPathKey(meta.ClientIP, dest.Scheme, dest.Host, destPath)] = binding
+	}
+	if devID := strings.TrimSpace(meta.DeviceID); devID != "" {
+		p.redirects[redirectDeviceExactKey(devID, dest.Scheme, dest.Host, destPath, dest.RawQuery)] = binding
+		if destPath != "" && destPath != "/" {
+			p.redirects[redirectDevicePathKey(devID, dest.Scheme, dest.Host, destPath)] = binding
+		}
 	}
 }
 
-func (p *playbackTracker) lookupRedirectLocked(clientIP, host, escapedPath, rawQuery string, now time.Time) (playbackRedirectBinding, bool) {
+func (p *playbackTracker) lookupRedirectLocked(clientIP, deviceID, scheme, host, escapedPath, rawQuery string, now time.Time) (playbackRedirectBinding, bool) {
 	if p == nil || len(p.redirects) == 0 || host == "" {
 		return playbackRedirectBinding{}, false
 	}
-	ek := redirectExactKey(clientIP, host, escapedPath, rawQuery)
-	if b, ok := p.redirects[ek]; ok {
+	tryKey := func(k string) (playbackRedirectBinding, bool) {
+		b, ok := p.redirects[k]
+		if !ok {
+			return playbackRedirectBinding{}, false
+		}
 		if now.Before(b.expiresAt) {
+			b.expiresAt = now.Add(playbackRedirectTTL)
+			p.redirects[k] = b
 			return b, true
 		}
-		delete(p.redirects, ek)
+		delete(p.redirects, k)
+		return playbackRedirectBinding{}, false
 	}
-	if escapedPath != "" && escapedPath != "/" {
-		pk := redirectPathKey(clientIP, host, escapedPath)
-		if b, ok := p.redirects[pk]; ok {
-			if now.Before(b.expiresAt) {
+	if devID := strings.TrimSpace(deviceID); devID != "" {
+		if b, ok := tryKey(redirectDeviceExactKey(devID, scheme, host, escapedPath, rawQuery)); ok {
+			return b, true
+		}
+		if escapedPath != "" && escapedPath != "/" {
+			if b, ok := tryKey(redirectDevicePathKey(devID, scheme, host, escapedPath)); ok {
 				return b, true
 			}
-			delete(p.redirects, pk)
+		}
+	}
+	if b, ok := tryKey(redirectExactKey(clientIP, scheme, host, escapedPath, rawQuery)); ok {
+		return b, true
+	}
+	if escapedPath != "" && escapedPath != "/" {
+		if b, ok := tryKey(redirectPathKey(clientIP, scheme, host, escapedPath)); ok {
+			return b, true
 		}
 	}
 	return playbackRedirectBinding{}, false
@@ -1031,7 +1182,7 @@ func (p *playbackTracker) AliasItemIDs(upstreamHost, canonicalID string) []strin
 	if p == nil || strings.TrimSpace(upstreamHost) == "" || strings.TrimSpace(canonicalID) == "" {
 		return nil
 	}
-	prefix := strings.ToLower(strings.TrimSpace(upstreamHost)) + "|"
+	prefix := normalizePlaybackHost("", upstreamHost) + "|"
 	canonicalID = strings.TrimSpace(canonicalID)
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -1136,11 +1287,11 @@ func (p *playbackTracker) indexMediaSourcesLocked(meta playbackRequestMeta, cano
 
 func (p *playbackTracker) resolveStreamTargetLocked(meta playbackRequestMeta, now time.Time) (upstreamHost, itemID string, binding *playbackRedirectBinding, ok bool) {
 	psID, msID := extractStreamQueryIDs(meta.RawQuery)
+	if b, found := p.lookupRedirectLocked(meta.ClientIP, meta.DeviceID, meta.Scheme, meta.UpstreamHost, meta.Path, meta.RawQuery, now); found {
+		return b.upstreamHost, p.canonicalItemIDLocked(b.upstreamHost, b.itemID, psID, msID), &b, true
+	}
 	if id, isStream, _ := extractEmbyItemIDFromPath(meta.Path); isStream && id != "" {
 		return meta.UpstreamHost, p.canonicalItemIDLocked(meta.UpstreamHost, id, psID, msID), nil, true
-	}
-	if b, found := p.lookupRedirectLocked(meta.ClientIP, meta.UpstreamHost, meta.Path, meta.RawQuery, now); found {
-		return b.upstreamHost, p.canonicalItemIDLocked(b.upstreamHost, b.itemID, psID, msID), &b, true
 	}
 	return "", "", nil, false
 }
@@ -1164,23 +1315,29 @@ func (p *playbackTracker) ObserveStreamRedirect(meta playbackRequestMeta, dest *
 		if origMeta.ClientIP == "" {
 			origMeta.ClientIP = binding.clientIP
 		}
+		if origMeta.IngressDomainID == "" {
+			origMeta.IngressDomainID = binding.ingressDomainID
+		}
 		if origMeta.DeviceID == "" {
 			origMeta.DeviceID = binding.deviceID
 		}
-		if origMeta.DeviceName == "" {
-			origMeta.DeviceName = binding.deviceName
-		}
-		if origMeta.ClientName == "" {
-			origMeta.ClientName = binding.clientName
-		}
-		if origMeta.Token == "" {
-			origMeta.Token = binding.token
-		}
-		if origMeta.TokenHash == "" {
-			origMeta.TokenHash = binding.tokenHash
-		}
-		if origMeta.UserID == "" {
-			origMeta.UserID = binding.userID
+		sameDevice := origMeta.DeviceID == "" || binding.deviceID == "" || origMeta.DeviceID == binding.deviceID
+		if sameDevice {
+			if origMeta.DeviceName == "" {
+				origMeta.DeviceName = binding.deviceName
+			}
+			if origMeta.ClientName == "" {
+				origMeta.ClientName = binding.clientName
+			}
+			if origMeta.Token == "" {
+				origMeta.Token = binding.token
+			}
+			if origMeta.TokenHash == "" {
+				origMeta.TokenHash = binding.tokenHash
+			}
+			if origMeta.UserID == "" {
+				origMeta.UserID = binding.userID
+			}
 		}
 	}
 	p.rememberRedirectLocked(origMeta, dest, itemID, now)
@@ -1214,7 +1371,8 @@ func (p *playbackTracker) IsRequestBlocked(clientIP, upstreamHost, reqPath, rawQ
 		if effMeta.DeviceID == "" {
 			effMeta.DeviceID = binding.deviceID
 		}
-		if effMeta.ClientName == "" {
+		sameDevice := effMeta.DeviceID == "" || binding.deviceID == "" || effMeta.DeviceID == binding.deviceID
+		if sameDevice && effMeta.ClientName == "" {
 			effMeta.ClientName = binding.clientName
 		}
 	}
@@ -1234,14 +1392,20 @@ func (p *playbackTracker) TerminateSession(sessionKey string, blockDuration time
 	exp := now.Add(blockDuration)
 
 	p.mu.Lock()
+	var deviceID string
 	sess := p.sessions[sessionKey]
 	if sess != nil {
 		clientIP = sess.clientIP
+		deviceID = sess.deviceID
 		upstreamHost = sess.upstreamHost
 		itemID = sess.itemID
 	}
 	if parts := strings.SplitN(sessionKey, "|", 4); len(parts) == 4 {
-		if clientIP == "" {
+		if parts[0] == playbackDeviceSessionKeyPrefix {
+			if deviceID == "" {
+				deviceID = strings.TrimSpace(parts[1])
+			}
+		} else if clientIP == "" {
 			clientIP = normalizeTelemetryClientIP(parts[0])
 		}
 		if upstreamHost == "" {
@@ -1256,9 +1420,13 @@ func (p *playbackTracker) TerminateSession(sessionKey string, blockDuration time
 		sameKey := k == sessionKey
 		sameStream := clientIP != "" && upstreamHost != "" && itemID != "" &&
 			normalizeTelemetryClientIP(s.clientIP) == normalizeTelemetryClientIP(clientIP) &&
-			strings.EqualFold(s.upstreamHost, upstreamHost) &&
+			samePlaybackHost(s.upstreamHost, upstreamHost) &&
 			s.itemID == itemID
-		if !sameKey && !sameStream {
+		sameDevice := deviceID != "" && upstreamHost != "" && itemID != "" &&
+			s.deviceID == deviceID &&
+			samePlaybackHost(s.upstreamHost, upstreamHost) &&
+			s.itemID == itemID
+		if !sameKey && !sameStream && !sameDevice {
 			continue
 		}
 		for fid, f := range s.flows {
@@ -1328,36 +1496,80 @@ func (p *playbackTracker) ObserveStreamStart(meta playbackRequestMeta) (itemID s
 		if effMeta.ClientIP == "" {
 			effMeta.ClientIP = binding.clientIP
 		}
+		if effMeta.IngressDomainID == "" {
+			effMeta.IngressDomainID = binding.ingressDomainID
+		}
 		if effMeta.DeviceID == "" {
 			effMeta.DeviceID = binding.deviceID
 		}
-		if effMeta.DeviceName == "" {
-			effMeta.DeviceName = binding.deviceName
-		}
-		if effMeta.ClientName == "" {
-			effMeta.ClientName = binding.clientName
-		}
-		if effMeta.Token == "" {
-			effMeta.Token = binding.token
-		}
-		if effMeta.TokenHash == "" {
-			effMeta.TokenHash = binding.tokenHash
-		}
-		if effMeta.UserID == "" {
-			effMeta.UserID = binding.userID
+		sameDevice := effMeta.DeviceID == "" || binding.deviceID == "" || effMeta.DeviceID == binding.deviceID
+		if sameDevice {
+			if effMeta.DeviceName == "" {
+				effMeta.DeviceName = binding.deviceName
+			}
+			if effMeta.ClientName == "" {
+				effMeta.ClientName = binding.clientName
+			}
+			if effMeta.Token == "" {
+				effMeta.Token = binding.token
+			}
+			if effMeta.TokenHash == "" {
+				effMeta.TokenHash = binding.tokenHash
+			}
+			if effMeta.UserID == "" {
+				effMeta.UserID = binding.userID
+			}
 		}
 	}
 
 	psID, msID := extractStreamQueryIDs(meta.RawQuery)
+	crossHostAttributed := false
+	if binding == nil {
+		if _, hasCached := p.items[playbackCacheKey(effMeta.UpstreamHost, extractedID)]; !hasCached {
+			var crossCands []*playbackSessionEntry
+			for _, s := range p.sessions {
+				if s == nil || s.stopped || s.itemID == "" || samePlaybackHost(s.upstreamHost, effMeta.UpstreamHost) {
+					continue
+				}
+				if s.title == "" || strings.HasPrefix(s.title, "媒体 #") || now.Sub(s.lastSeenAt) > 2*time.Minute {
+					continue
+				}
+				if !playbackClientsCompatible(s.clientName, effMeta.ClientName) {
+					continue
+				}
+				strongPlaySession := psID != "" && s.playSessionID != "" && s.playSessionID == psID &&
+					(effMeta.DeviceID == "" || s.deviceID == "" || effMeta.DeviceID == s.deviceID)
+				siblingDeviceMatch := effMeta.DeviceID != "" && s.deviceID == effMeta.DeviceID &&
+					s.itemID == extractedID && sharesParentDomain(s.upstreamHost, effMeta.UpstreamHost)
+				if strongPlaySession || siblingDeviceMatch {
+					crossCands = append(crossCands, s)
+				}
+			}
+			if len(crossCands) > 0 {
+				sameTarget := true
+				firstHost, firstItem := crossCands[0].upstreamHost, crossCands[0].itemID
+				for _, c := range crossCands[1:] {
+					if !samePlaybackHost(c.upstreamHost, firstHost) || c.itemID != firstItem {
+						sameTarget = false
+						break
+					}
+				}
+				if sameTarget {
+					effMeta.UpstreamHost = firstHost
+					extractedID = firstItem
+					crossHostAttributed = true
+				}
+			}
+		}
+	}
 	if effMeta.DeviceID != "" {
 		if _, hasCached := p.items[playbackCacheKey(effMeta.UpstreamHost, extractedID)]; !hasCached {
-			normIP := normalizeTelemetryClientIP(effMeta.ClientIP)
 			var reverseCands []*playbackSessionEntry
 			for _, s := range p.sessions {
 				if s == nil || s.stopped || s.itemID == "" || s.itemID == extractedID {
 					continue
 				}
-				if normalizeTelemetryClientIP(s.clientIP) != normIP || s.deviceID != effMeta.DeviceID || !strings.EqualFold(s.upstreamHost, effMeta.UpstreamHost) {
+				if s.deviceID != effMeta.DeviceID || !samePlaybackHost(s.upstreamHost, effMeta.UpstreamHost) {
 					continue
 				}
 				if len(s.flows) == 0 && s.closedBytesOut == 0 && s.title != "" && !strings.HasPrefix(s.title, "媒体 #") && now.Sub(s.lastSeenAt) <= 30*time.Second {
@@ -1397,10 +1609,11 @@ func (p *playbackTracker) ObserveStreamStart(meta playbackRequestMeta) (itemID s
 		}
 	}
 
-	// Never trigger async metadata lookup against redirected CDN DialAddresses/UpstreamHost (binding != nil).
+	// Never trigger async metadata lookup against redirected or cross-host CDN DialAddresses.
 	cached, hasCached := p.items[playbackCacheKey(effMeta.UpstreamHost, extractedID)]
 	rich := hasCached && cached.Title != "" && cached.MediaType != "" && !cached.FromFilename
-	if binding == nil && !rich && effMeta.Token != "" && len(effMeta.DialAddresses) > 0 {
+	allowLookup := !crossHostAttributed && (binding == nil || samePlaybackHost(effMeta.UpstreamHost, meta.UpstreamHost))
+	if allowLookup && !rich && effMeta.Token != "" && len(effMeta.DialAddresses) > 0 {
 		lKey := playbackCacheKey(effMeta.UpstreamHost, extractedID)
 		if last, seen := p.lookups[lKey]; !seen || now.Sub(last) > 5*time.Minute {
 			if len(p.lookups) > 2048 {
@@ -1427,11 +1640,14 @@ func (p *playbackTracker) ObserveStreamEnd(meta playbackRequestMeta, bytesOut in
 		if origHost, extractedID, binding, ok := p.resolveStreamTargetLocked(meta, now); ok && extractedID != "" {
 			effMeta := meta
 			effMeta.UpstreamHost = origHost
-			if binding != nil && effMeta.DeviceID == "" {
-				effMeta.DeviceID = binding.deviceID
-			}
-			if binding != nil && effMeta.ClientName == "" {
-				effMeta.ClientName = binding.clientName
+			if binding != nil {
+				if effMeta.DeviceID == "" {
+					effMeta.DeviceID = binding.deviceID
+				}
+				sameDevice := effMeta.DeviceID == "" || binding.deviceID == "" || effMeta.DeviceID == binding.deviceID
+				if sameDevice && effMeta.ClientName == "" {
+					effMeta.ClientName = binding.clientName
+				}
 			}
 			sess = p.sessions[p.sessionKeyFor(effMeta, extractedID)]
 		}
@@ -1503,7 +1719,8 @@ func (p *playbackTracker) findAliasStreamSessionsLocked(meta playbackRequestMeta
 		if s == nil || s.stopped || s.itemID == canonicalID {
 			continue
 		}
-		if normalizeTelemetryClientIP(s.clientIP) != normIP || !strings.EqualFold(s.upstreamHost, meta.UpstreamHost) {
+		sameDevice := meta.DeviceID != "" && s.deviceID == meta.DeviceID
+		if (!sameDevice && normalizeTelemetryClientIP(s.clientIP) != normIP) || !samePlaybackHost(s.upstreamHost, meta.UpstreamHost) {
 			continue
 		}
 		if !playbackClientsCompatible(s.clientName, meta.ClientName) {
@@ -1536,6 +1753,35 @@ func (p *playbackTracker) findAliasStreamSessionsLocked(meta playbackRequestMeta
 	return nil
 }
 
+func (p *playbackTracker) findCrossHostPlaceholderSessionsLocked(meta playbackRequestMeta, canonicalID, playSessionID, resolvedUser string, now time.Time) []*playbackSessionEntry {
+	if p == nil || canonicalID == "" || meta.UpstreamHost == "" {
+		return nil
+	}
+	var out []*playbackSessionEntry
+	for _, s := range p.sessions {
+		if s == nil || s.stopped || samePlaybackHost(s.upstreamHost, meta.UpstreamHost) {
+			continue
+		}
+		if (s.title != "" && !strings.HasPrefix(s.title, "媒体 #")) || s.mediaType != "" || s.positionSec != 0 || now.Sub(s.lastSeenAt) > 2*time.Minute {
+			continue
+		}
+		if !playbackClientsCompatible(s.clientName, meta.ClientName) {
+			continue
+		}
+		if !playbackUsersCompatible(s.userID, s.userName, meta.UserID, resolvedUser) {
+			continue
+		}
+		strongPlaySession := playSessionID != "" && s.playSessionID != "" && s.playSessionID == playSessionID &&
+			(meta.DeviceID == "" || s.deviceID == "" || meta.DeviceID == s.deviceID)
+		siblingDeviceMatch := meta.DeviceID != "" && s.deviceID == meta.DeviceID &&
+			s.itemID == canonicalID && sharesParentDomain(s.upstreamHost, meta.UpstreamHost)
+		if strongPlaySession || siblingDeviceMatch {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // ObservePlayingReport parses Emby/Jellyfin POST /Sessions/Playing(|/Progress|/Stopped) request bodies.
 func (p *playbackTracker) ObservePlayingReport(meta playbackRequestMeta, body []byte) (itemID string, needsLookup bool) {
 	if p == nil || len(body) == 0 {
@@ -1564,6 +1810,14 @@ func (p *playbackTracker) ObservePlayingReport(meta playbackRequestMeta, body []
 		parsedItem, hasParsedItem = parseEmbyItemMap(payload.Item)
 	}
 	now := time.Now()
+	var cancels []context.CancelFunc
+	defer func() {
+		for _, fn := range cancels {
+			if fn != nil {
+				fn()
+			}
+		}
+	}()
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1617,30 +1871,50 @@ func (p *playbackTracker) ObservePlayingReport(meta playbackRequestMeta, body []
 	if action == "stopped" {
 		normIP := normalizeTelemetryClientIP(meta.ClientIP)
 		key := p.sessionKeyFor(meta, id)
-		if sess := p.sessions[key]; sess != nil {
-			if payload.PositionTicks != nil && *payload.PositionTicks > 0 {
-				sess.positionSec = *payload.PositionTicks / 10_000_000
+		stopSessionLocked := func(s *playbackSessionEntry) {
+			if s == nil {
+				return
 			}
-			sess.paused = false
-			sess.stopped = true
-			sess.lastSeenAt = now
+			if payload.PositionTicks != nil && *payload.PositionTicks > 0 {
+				s.positionSec = *payload.PositionTicks / 10_000_000
+			}
+			s.paused = false
+			s.stopped = true
+			s.lastSeenAt = now
+			for fid, f := range s.flows {
+				if f != nil {
+					if dl := f.downloadTotal.Load(); dl > 0 {
+						s.closedBytesOut += dl
+					}
+					if f.cancel != nil {
+						cancels = append(cancels, f.cancel)
+					}
+				}
+				delete(p.flowSessions, fid)
+				delete(s.flows, fid)
+			}
 		}
+		stopSessionLocked(p.sessions[key])
 		for _, s := range p.sessions {
-			if s == nil || s.deviceID != "" || len(s.flows) > 0 {
+			if s == nil || s.stopped {
 				continue
 			}
-			if normalizeTelemetryClientIP(s.clientIP) == normIP && strings.EqualFold(s.upstreamHost, meta.UpstreamHost) && s.itemID == id && playbackClientsCompatible(s.clientName, meta.ClientName) && playbackUsersCompatible(s.userID, s.userName, meta.UserID, resolvedUser) {
-				s.paused = false
-				s.stopped = true
-				s.lastSeenAt = now
+			if !samePlaybackHost(s.upstreamHost, meta.UpstreamHost) || s.itemID != id ||
+				!playbackClientsCompatible(s.clientName, meta.ClientName) ||
+				!playbackUsersCompatible(s.userID, s.userName, meta.UserID, resolvedUser) {
+				continue
+			}
+			sameDevice := meta.DeviceID != "" && s.deviceID == meta.DeviceID
+			sameWeakIP := s.deviceID == "" && normalizeTelemetryClientIP(s.clientIP) == normIP
+			if sameDevice || sameWeakIP {
+				stopSessionLocked(s)
 			}
 		}
 		for _, aliasSess := range p.findAliasStreamSessionsLocked(meta, id, payload.PlaySessionID, payload.MediaSourceID, resolvedUser, true, false, now) {
-			if len(aliasSess.flows) == 0 {
-				aliasSess.paused = false
-				aliasSess.stopped = true
-				aliasSess.lastSeenAt = now
-			}
+			stopSessionLocked(aliasSess)
+		}
+		for _, crossSess := range p.findCrossHostPlaceholderSessionsLocked(meta, id, payload.PlaySessionID, resolvedUser, now) {
+			stopSessionLocked(crossSess)
 		}
 		return id, false
 	}
@@ -1664,6 +1938,9 @@ func (p *playbackTracker) ObservePlayingReport(meta playbackRequestMeta, body []
 	for _, aliasSess := range p.findAliasStreamSessionsLocked(meta, id, payload.PlaySessionID, payload.MediaSourceID, resolvedUser, targetHasTraffic, true, now) {
 		mergePlaybackSessionsLocked(p, sess, aliasSess)
 	}
+	for _, crossSess := range p.findCrossHostPlaceholderSessionsLocked(meta, id, payload.PlaySessionID, resolvedUser, now) {
+		mergePlaybackSessionsLocked(p, sess, crossSess)
+	}
 
 	cached, hasCached := p.items[playbackCacheKey(meta.UpstreamHost, id)]
 	rich := hasCached && cached.Title != "" && cached.MediaType != "" && !cached.FromFilename
@@ -1682,9 +1959,10 @@ func (p *playbackTracker) ObservePlayingReport(meta playbackRequestMeta, body []
 
 // ObserveJSONResponse passively extracts user names, media item metadata, and PlaybackInfo
 // from Emby/Jellyfin JSON payloads already parsed during response rewriting.
-func (p *playbackTracker) ObserveJSONResponse(meta playbackRequestMeta, value any) {
+// It returns true if an authenticated/profiled user matches an active playback ban rule.
+func (p *playbackTracker) ObserveJSONResponse(meta playbackRequestMeta, value any) bool {
 	if p == nil || value == nil || meta.UpstreamHost == "" {
-		return
+		return false
 	}
 	root, ok := value.(map[string]any)
 	if !ok {
@@ -1699,13 +1977,14 @@ func (p *playbackTracker) ObserveJSONResponse(meta playbackRequestMeta, value an
 			}
 			p.mu.Unlock()
 		}
-		return
+		return false
 	}
 
 	lowerPath := strings.ToLower(meta.Path)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	banned := false
 	// 1. User Authentication / Profile responses
 	if userObj, hasUser := root["User"].(map[string]any); hasUser {
 		uid := jsonStringField(userObj, "Id")
@@ -1717,10 +1996,29 @@ func (p *playbackTracker) ObserveJSONResponse(meta playbackRequestMeta, value an
 			tokHash = hex.EncodeToString(sum[:12])
 		}
 		p.rememberUserLocked(meta.UpstreamHost, uid, uname, tokHash, meta.DeviceID)
+		if p.isObservedUserBannedLocked(meta.UpstreamHost, uname, uid, tokHash, meta.DeviceID) {
+			banned = true
+		}
 	} else if strings.Contains(lowerPath, "/users/") && !strings.Contains(lowerPath, "/items") {
 		if _, hasPolicy := root["Policy"]; hasPolicy || root["HasPassword"] != nil || root["Configuration"] != nil {
-			p.rememberUserLocked(meta.UpstreamHost, jsonStringField(root, "Id"), jsonStringField(root, "Name"), meta.TokenHash, meta.DeviceID)
+			uid := jsonStringField(root, "Id")
+			uname := jsonStringField(root, "Name")
+			isMe := strings.HasSuffix(strings.TrimSuffix(lowerPath, "/"), "/users/me")
+			existingBoundUser := ""
+			if meta.TokenHash != "" {
+				existingBoundUser = p.usersByToken[playbackCacheKey(meta.UpstreamHost, meta.TokenHash)]
+			}
+			// Do not let an Emby admin inspecting another user's profile in Dashboard poison their own token/device.
+			if isMe || existingBoundUser == "" || strings.EqualFold(existingBoundUser, uname) {
+				p.rememberUserLocked(meta.UpstreamHost, uid, uname, meta.TokenHash, meta.DeviceID)
+				if p.isObservedUserBannedLocked(meta.UpstreamHost, uname, uid, meta.TokenHash, meta.DeviceID) {
+					banned = true
+				}
+			}
 		}
+	}
+	if banned {
+		return true
 	}
 
 	// 2. PlaybackInfo response (/Items/{ItemId}/PlaybackInfo)
@@ -1739,7 +2037,7 @@ func (p *playbackTracker) ObserveJSONResponse(meta playbackRequestMeta, value an
 			}
 			p.indexMediaSourcesLocked(meta, itemID, sources, true)
 		}
-		return
+		return false
 	}
 
 	// 3. Collection responses (Items[], SearchHints[])
@@ -1756,7 +2054,7 @@ func (p *playbackTracker) ObserveJSONResponse(meta playbackRequestMeta, value an
 					}
 				}
 			}
-			return
+			return false
 		}
 	}
 
@@ -1767,6 +2065,7 @@ func (p *playbackTracker) ObserveJSONResponse(meta playbackRequestMeta, value an
 			p.indexMediaSourcesLocked(meta, item.ItemID, sources, false)
 		}
 	}
+	return false
 }
 
 // FetchItemMetadataAsync performs a single SSRF-pinned background lookup to resolve
@@ -1792,10 +2091,19 @@ func (p *playbackTracker) FetchItemMetadataAsync(meta playbackRequestMeta, itemI
 		if scheme != "http" && scheme != "https" {
 			scheme = "https"
 		}
-		prefix := ""
-		if strings.HasPrefix(strings.ToLower(meta.Path), "/emby/") {
-			prefix = "/emby"
+		basePrefix := strings.TrimRight(meta.UpstreamBasePath, "/")
+		trimmedPath := meta.Path
+		if basePrefix != "" && strings.HasPrefix(trimmedPath, basePrefix) {
+			rest := trimmedPath[len(basePrefix):]
+			if rest == "" || strings.HasPrefix(rest, "/") {
+				trimmedPath = rest
+			}
 		}
+		embyPrefix := ""
+		if strings.HasPrefix(strings.ToLower(trimmedPath), "/emby/") {
+			embyPrefix = "/emby"
+		}
+		prefix := basePrefix + embyPrefix
 		var endpoint string
 		if meta.UserID != "" {
 			endpoint = fmt.Sprintf("%s://%s%s/Users/%s/Items/%s", scheme, meta.UpstreamHost, prefix, url.PathEscape(meta.UserID), url.PathEscape(itemID))
@@ -1811,7 +2119,8 @@ func (p *playbackTracker) FetchItemMetadataAsync(meta playbackRequestMeta, itemI
 		req.Header.Set("Accept", "application/json")
 		dialer := &net.Dialer{Timeout: 2500 * time.Millisecond}
 		transport := &http.Transport{
-			Proxy: nil,
+			Proxy:           nil,
+			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: meta.UpstreamInsecureTLS},
 			DialContext: func(c context.Context, network, _ string) (net.Conn, error) {
 				var lastErr error
 				for _, addr := range meta.DialAddresses {
@@ -1855,6 +2164,28 @@ func (p *playbackTracker) FetchItemMetadataAsync(meta playbackRequestMeta, itemI
 	}()
 }
 
+// ActiveCountForDomain returns the count of non-stopped active playback sessions
+// matching domainID (or all sessions when domainID is empty).
+func (p *playbackTracker) ActiveCountForDomain(domainID string) int {
+	if p == nil {
+		return 0
+	}
+	now := time.Now()
+	p.mu.Lock()
+	p.pruneLocked(now)
+	count := 0
+	for _, sess := range p.sessions {
+		if sess == nil || sess.stopped {
+			continue
+		}
+		if domainID == "" || sess.ingressDomainID == domainID {
+			count++
+		}
+	}
+	p.mu.Unlock()
+	return count
+}
+
 // Snapshot returns currently active playback sessions sorted by live download speed then recency.
 func (p *playbackTracker) Snapshot() []playbackSessionSnapshot {
 	if p == nil {
@@ -1865,7 +2196,7 @@ func (p *playbackTracker) Snapshot() []playbackSessionSnapshot {
 	p.pruneLocked(now)
 	out := make([]playbackSessionSnapshot, 0, len(p.sessions))
 	for _, sess := range p.sessions {
-		if sess.stopped && len(sess.flows) == 0 {
+		if sess.stopped {
 			continue
 		}
 		var dlBPS int64
@@ -1888,6 +2219,8 @@ func (p *playbackTracker) Snapshot() []playbackSessionSnapshot {
 		out = append(out, playbackSessionSnapshot{
 			SessionKey:     sess.key,
 			UserName:       sess.userName,
+			UserID:         sess.userID,
+			TokenHash:      sess.tokenHash,
 			ClientIP:       sess.clientIP,
 			ClientName:     sess.clientName,
 			DeviceName:     sess.deviceName,
@@ -2152,6 +2485,7 @@ func (s *telemetryStore) UpsertWatchHistory(ctx context.Context, sessions []play
 			node_id = CASE WHEN excluded.node_id != '' THEN excluded.node_id ELSE watch_history.node_id END,
 			node_name = CASE WHEN excluded.node_name != '' THEN excluded.node_name ELSE watch_history.node_name END,
 			user_name = CASE WHEN excluded.user_name != '' THEN excluded.user_name ELSE watch_history.user_name END,
+			client_ip = CASE WHEN excluded.client_ip != '' THEN excluded.client_ip ELSE watch_history.client_ip END,
 			client_name = CASE WHEN excluded.client_name != '' THEN excluded.client_name ELSE watch_history.client_name END,
 			device_name = CASE WHEN excluded.device_name != '' THEN excluded.device_name ELSE watch_history.device_name END,
 			media_type = CASE WHEN excluded.media_type != '' THEN excluded.media_type ELSE watch_history.media_type END,
@@ -2177,26 +2511,52 @@ func (s *telemetryStore) UpsertWatchHistory(ctx context.Context, sessions []play
 			continue
 		}
 		if sess.ItemID != "" && sess.ClientIP != "" && sess.UpstreamHost != "" && !strings.Contains(sess.SessionKey, "|generic|") {
-			hostLower := strings.ToLower(strings.TrimSpace(sess.UpstreamHost))
+			hostNorm := normalizePlaybackHost("", sess.UpstreamHost)
+			hostRaw := strings.ToLower(strings.TrimSpace(sess.UpstreamHost))
+			hostVariants := []string{hostNorm}
+			if hostRaw != "" && hostRaw != hostNorm {
+				hostVariants = append(hostVariants, hostRaw)
+			}
 			prefix := ""
 			includeUnprefixed := sess.NodeID == "" || sess.NodeID == "local"
 			if sess.NodeID != "" {
 				prefix = sess.NodeID + "|"
 			}
-			candKeys := []string{
-				prefix + sess.ClientIP + "|generic|" + hostLower + "|" + sess.ItemID,
-			}
-			if includeUnprefixed && prefix != "" {
-				candKeys = append(candKeys, sess.ClientIP+"|generic|"+hostLower+"|"+sess.ItemID)
-			}
-			if sess.ClientName != "" {
-				cLower := strings.ToLower(strings.TrimSpace(sess.ClientName))
-				if k1 := prefix + sess.ClientIP + "|" + cLower + "|" + hostLower + "|" + sess.ItemID; k1 != sess.SessionKey {
-					candKeys = append(candKeys, k1)
-				}
+			var candKeys []string
+			for _, hostLower := range hostVariants {
+				candKeys = append(candKeys, prefix+sess.ClientIP+"|generic|"+hostLower+"|"+sess.ItemID)
 				if includeUnprefixed && prefix != "" {
-					if k2 := sess.ClientIP + "|" + cLower + "|" + hostLower + "|" + sess.ItemID; k2 != sess.SessionKey {
-						candKeys = append(candKeys, k2)
+					candKeys = append(candKeys, sess.ClientIP+"|generic|"+hostLower+"|"+sess.ItemID)
+				}
+				if sess.ClientName != "" {
+					cLower := strings.ToLower(strings.TrimSpace(sess.ClientName))
+					if k1 := prefix + sess.ClientIP + "|" + cLower + "|" + hostLower + "|" + sess.ItemID; k1 != sess.SessionKey {
+						candKeys = append(candKeys, k1)
+					}
+					if includeUnprefixed && prefix != "" {
+						if k2 := sess.ClientIP + "|" + cLower + "|" + hostLower + "|" + sess.ItemID; k2 != sess.SessionKey {
+							candKeys = append(candKeys, k2)
+						}
+					}
+				}
+				if devPart := sanitizeSessionKeyPart(sess.DeviceID); devPart != "" {
+					for _, kCand := range []string{
+						prefix + sess.ClientIP + "|" + devPart + "|" + hostLower + "|" + sess.ItemID,
+						prefix + playbackDeviceSessionKeyPrefix + "|" + devPart + "|" + hostLower + "|" + sess.ItemID,
+					} {
+						if kCand != sess.SessionKey {
+							candKeys = append(candKeys, kCand)
+						}
+					}
+					if includeUnprefixed && prefix != "" {
+						for _, kCand := range []string{
+							sess.ClientIP + "|" + devPart + "|" + hostLower + "|" + sess.ItemID,
+							playbackDeviceSessionKeyPrefix + "|" + devPart + "|" + hostLower + "|" + sess.ItemID,
+						} {
+							if kCand != sess.SessionKey {
+								candKeys = append(candKeys, kCand)
+							}
+						}
 					}
 				}
 			}
@@ -2219,19 +2579,26 @@ func (s *telemetryStore) UpsertWatchHistory(ctx context.Context, sessions []play
 		if !strings.HasPrefix(sess.Title, "媒体 #") && sess.ItemID != "" && sess.ClientIP != "" && sess.UpstreamHost != "" {
 			parts := strings.Split(sess.SessionKey, "|")
 			dev := ""
+			hasExplicitDevKey := false
 			if len(parts) == 5 && sess.NodeID != "" {
 				dev = parts[2]
+				hasExplicitDevKey = parts[1] == playbackDeviceSessionKeyPrefix
 			} else if len(parts) == 4 {
 				dev = parts[1]
+				hasExplicitDevKey = parts[0] == playbackDeviceSessionKeyPrefix
+			}
+			if !hasExplicitDevKey && sess.DeviceID != "" {
+				dev = sanitizeSessionKeyPart(sess.DeviceID)
+				hasExplicitDevKey = dev != ""
+			}
+			type orphanTwin struct {
+				key     string
+				bytes   int64
+				started int64
 			}
 			if dev != "" && dev != "generic" && !strings.EqualFold(dev, sess.ClientName) {
 				if lastPipe := strings.LastIndex(sess.SessionKey, "|"); lastPipe > 0 {
 					keyPrefix := sess.SessionKey[:lastPipe+1]
-					type orphanTwin struct {
-						key     string
-						bytes   int64
-						started int64
-					}
 					var orphans []orphanTwin
 					if rows, qErr := tx.QueryContext(ctx, `
 						SELECT session_key, bytes_out, started_at
@@ -2261,6 +2628,53 @@ func (s *telemetryStore) UpsertWatchHistory(ctx context.Context, sessions []play
 						}
 						_, _ = tx.ExecContext(ctx, `DELETE FROM watch_history WHERE session_key=?`, o.key)
 					}
+				}
+			}
+			if rows, qErr := tx.QueryContext(ctx, `
+				SELECT session_key, upstream_host, client_ip, bytes_out, started_at
+				FROM watch_history
+				WHERE node_id = ?
+				  AND item_id = ?
+				  AND session_key != ?
+				  AND title LIKE '媒体 #%'
+				  AND media_type = ''
+				  AND position_sec = 0
+				  AND ABS(last_seen_at - ?) <= 120`,
+				sess.NodeID, sess.ItemID, sess.SessionKey, sess.LastSeenAt,
+			); qErr == nil {
+				var crossOrphans []orphanTwin
+				devTokenMid := ""
+				devTokenPrefix := ""
+				if hasExplicitDevKey && dev != "" {
+					devTokenMid = "|" + playbackDeviceSessionKeyPrefix + "|" + dev + "|"
+					devTokenPrefix = playbackDeviceSessionKeyPrefix + "|" + dev + "|"
+				}
+				for rows.Next() {
+					var o orphanTwin
+					var rowHost, rowIP string
+					if rows.Scan(&o.key, &rowHost, &rowIP, &o.bytes, &o.started) == nil {
+						if !sharesParentDomain(rowHost, sess.UpstreamHost) {
+							continue
+						}
+						if devTokenMid != "" {
+							if !strings.Contains(o.key, devTokenMid) && !strings.HasPrefix(o.key, devTokenPrefix) {
+								continue
+							}
+						} else if rowIP == "" || rowIP != sess.ClientIP {
+							continue
+						}
+						crossOrphans = append(crossOrphans, o)
+					}
+				}
+				_ = rows.Close()
+				for _, o := range crossOrphans {
+					if o.bytes > sess.BytesOut {
+						sess.BytesOut = o.bytes
+					}
+					if o.started > 0 && (sess.StartedAt == 0 || o.started < sess.StartedAt) {
+						sess.StartedAt = o.started
+					}
+					_, _ = tx.ExecContext(ctx, `DELETE FROM watch_history WHERE session_key=?`, o.key)
 				}
 			}
 		}

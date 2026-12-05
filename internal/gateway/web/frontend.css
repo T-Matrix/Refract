@@ -105,7 +105,8 @@ body[data-role="controller"] .feature-bar,
 body[data-role="controller"] #edge-nodes-section,
 body[data-role="controller"] #emby-health-section,
 body[data-role="controller"] #health-anchor,
-body[data-role="controller"] #geo-notice { display: none !important; }
+body[data-role="controller"] #geo-notice,
+body[data-role="controller"] .domain-live-card { display: none !important; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .skip-link {
@@ -215,8 +216,8 @@ body[data-role="controller"] #geo-notice { display: none !important; }
 
 /* Hero Stage — Centered Single Focal Point */
 main { display: flex; flex-direction: column; justify-content: center; }
-.hero-stage { padding: clamp(36px, 6.5vh, 72px) 0 40px; }
-.hero-stack { display: flex; flex-direction: column; align-items: center; gap: 28px; }
+.hero-stage { padding: clamp(24px, 4.5vh, 52px) 0 32px; }
+.hero-stack { display: flex; flex-direction: column; align-items: center; gap: 22px; }
 
 .hero-intro {
   text-align: center; max-width: 680px;
@@ -965,6 +966,122 @@ body[data-role="controller"] .footer-inner { min-height: 42px; }
 }
 .feature-caption.swapping { opacity: 0; transform: translateY(3px); }
 
+/* Live Domain Speed & Telemetry Card */
+.domain-live-card {
+  width: min(100%, 720px);
+  min-height: 88px;
+  contain: layout style;
+  border-radius: 16px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+  padding: 11px 15px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  animation: stage-enter 480ms 60ms var(--ease-out) both;
+}
+.domain-live-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.domain-live-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.domain-live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex: 0 0 8px;
+  background: var(--emerald);
+  box-shadow: 0 0 0 3px var(--emerald-soft);
+  animation: pulse-ring 2.6s ease-in-out infinite;
+}
+.domain-live-card[data-state="offline"] .domain-live-dot {
+  background: var(--rose);
+  box-shadow: none;
+  animation: none;
+}
+.domain-live-title strong {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.domain-live-proto {
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--emerald-border);
+  background: var(--emerald-soft);
+  color: var(--emerald);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 640;
+}
+.domain-live-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.domain-live-ping-btn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  transition: border-color 150ms ease, color 150ms ease, background-color 150ms ease;
+}
+.domain-live-ping-btn:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.domain-live-ping-btn:disabled { opacity: 0.6; cursor: wait; }
+.domain-live-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 9px;
+}
+.domain-live-tile {
+  padding: 8px 11px;
+  border-radius: 11px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.domain-live-label { font-size: 10.5px; color: var(--text-muted); font-weight: 560; }
+.domain-live-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.domain-live-val.is-active { color: var(--accent); }
+.domain-live-val.is-good { color: var(--emerald); }
+.domain-live-val.is-ok { color: var(--accent-sky); }
+.domain-live-val.is-warn { color: var(--amber); }
+.domain-live-val.is-bad { color: var(--rose); }
+
 /* Public Emby Health Section (Conditional) */
 .health-section { padding: 12px 0 44px; animation: stage-enter 420ms var(--ease-out) both; }
 .health-head {
@@ -1114,6 +1231,8 @@ body[data-role="controller"] .footer-inner { min-height: 42px; }
   .copy-feedback { text-align: left; }
   .health-groups { grid-template-columns: 1fr; }
   .public-health-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .domain-live-card { padding: 12px 13px; }
+  .domain-live-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .footer-inner { justify-content: center; padding: 10px 0; }
 }
 

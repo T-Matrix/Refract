@@ -25,28 +25,28 @@ import (
 	"time"
 )
 
-var Version = "2.0.0-beta.1"
+var Version = "2.0.0"
 
 const currentReleaseNotes = `## 新增功能
 
-- 新增 Controller / Edge Agent 分布式集群架构、在线版本下发与多域名集中管理。
-- 支持边缘节点 AutoTLS（Let's Encrypt HTTP-01 / DNS-01）与 Cloudflare / AxisNow 智能多线 DNS 调度及故障切换。
-- 新增可视化 DAG 防火墙（WAF）规则与客户端 GeoIP 访问控制。
-- 新增 Emby 服务器实时“正在观看 / 播放历史”会话监控、多版本片源归并、实时码率与单流踢线阻断。
-- 新增边缘节点 Linux 主网卡（双向 / 出站 / 入站）月度流量计费、告警与自动排空恢复机制。
+- 正式发布 Refract v2.0.0：支持 **普通反代**（固定 Emby 后端域名绑定，直连代理，含单域强制 HTTP/1.1 与跳过后端证书校验开关）与 **通用反代**（/https://... 动态折射）。
+- 新增 Controller / Edge Agent 分布式集群架构、在线版本下发与多域名集中管理，支持边缘节点 AutoTLS（HTTP-01 / DNS-01）与 Cloudflare / AxisNow 智能多线 DNS 调度及故障切换。
+- 新增可视化 DAG 防火墙（WAF）规则，支持国家及中国省份级 GeoIP 访问控制、播放器/路径/时间段匹配与触发追踪。
+- 新增 Emby 服务器实时“正在观看 / 播放历史”会话监控、多版本片源归并、实时码率统计，支持一键踢线及“用户 + 后端域名”维度观看封禁，以及 Emby 图片 LRU 内存缓存与用户统计排行。
+- 新增边缘节点 Linux 主网卡（双向 / 出站 / 入站）月度流量计费、告警与自动排空恢复机制，以及 HTTP/3 边缘服务与全栈可调参数面板。
 
 ## 修复内容
 
-- 支持 SemVer 预发布版本号（如 v2.0.0-beta.1）解析、升级比对与自动化 Pre-release 发布。
-- 排除 /AdditionalParts、字幕与缩略图等非流请求误创建播放会话的问题，并完善播放缓存与踢线校验。
-- 加固网卡计费抗乱序与重置校验、DNS 缓存精细失效及跨平台编译兼容。
+- 完善普通反代与通用反代之间的域级 HMAC 签名隔离、重定向防绕过校验与默认上游路径清洗，阻断跨模式复用与 SSRF/开放重定向风险。
+- 修复正在观看账户筛选、封禁状态保留、多版本合并计时、网卡计费单调时钟与备份恢复原子同步等前后端一致性问题。
+- 加固代理连接取消空指针防护、HTTP/3 优雅停机、DNS 并发同步锁持久化、AutoTLS DNS-01 自动续期及备份清理。
 
 ## 安全
 
-- 严格校验可信代理 CIDR 与自定义客户端 IP 头，阻断 Real-IP 与 CF-IPCountry 伪造。
-- 修复 AutoTLS HTTP 跳转 Open Redirect、WAF 查询路径匹配与动态目标设备识别绕过问题，收紧 Controller 公开节点接口视图。`
+- 严格校验可信代理 CIDR 与自定义客户端 IP 头，阻断 Real-IP 与 CF-IPCountry 伪造；普通反代后端跳过证书校验严格限定仅对预设默认后端生效。
+- 修复 Emby 用户档案关联防越权绑定、封禁用户设备伪造绕过与封禁响应敏感头清理，防止越权踢线与凭据泄露。`
 
-const currentReleasePublishedAt = "2026-11-26T00:00:00+08:00"
+const currentReleasePublishedAt = "2026-12-05T16:00:00+08:00"
 
 const (
 	defaultReleaseAPI        = "https://api.github.com/repos/T-Matrix/Refract/releases/latest"

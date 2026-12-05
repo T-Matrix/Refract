@@ -110,3 +110,152 @@ func TestHealthPublishesConfiguredFrontendEntry(t *testing.T) {
 		t.Fatalf("health status=%d payload=%#v", response.Code, payload)
 	}
 }
+
+func TestDomainTrafficCounterWindowAndActive(t *testing.T) {
+	t.Parallel()
+
+	c := newDomainTrafficCounter()
+	c.AddActive(2)
+	c.AddUpload(128)
+	c.AddDownload(4096)
+
+	snap := c.Snapshot()
+	if snap.ActiveRequests != 2 || snap.UploadTotal != 128 || snap.DownloadTotal != 4096 || snap.UploadBPS != 128 || snap.DownloadBPS != 4096 {
+		t.Fatalf("unexpected current-second snapshot: %+v", snap)
+	}
+
+	nowSec := c.monotonicSec()
+	c.mu.Lock()
+	c.curSec = nowSec - 1
+	c.curUp = 256
+	c.curDown = 8192
+	c.prevSec = nowSec - 2
+	c.prevUp = 999
+	c.prevDown = 999
+	c.mu.Unlock()
+
+	snapPrev := c.Snapshot()
+	if snapPrev.UploadBPS != 256 || snapPrev.DownloadBPS != 8192 {
+		t.Fatalf("expected previous-second hold rate (256, 8192), got (%d, %d)", snapPrev.UploadBPS, snapPrev.DownloadBPS)
+	}
+
+	c.mu.Lock()
+	c.curSec = nowSec - 5
+	c.mu.Unlock()
+	c.AddActive(-2)
+
+	snapIdle := c.Snapshot()
+	if snapIdle.ActiveRequests != 0 || snapIdle.UploadBPS != 0 || snapIdle.DownloadBPS != 0 || snapIdle.DownloadTotal != 4096 {
+		t.Fatalf("expected zeroed stale rate and preserved totals, got %+v", snapIdle)
+	}
+}
+
+func TestHealthLiveMetricsIsolatedPerAgentDomainAndHiddenOnController(t *testing.T) {
+	t.Parallel()
+
+	payload := strings.Repeat("emby-stream-bytes-", 64)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, payload)
+	}))
+	defer upstream.Close()
+
+	cfg := testConfig()
+	cfg.AllowPrivateTargets = true
+	cfg.AllowUnsigned = true
+	agentGw, err := NewChecked(cfg)
+	if err != nil {
+		t.Fatalf("NewChecked agent: %v", err)
+	}
+	agentGw.cfg.Role = RoleAgent
+	defer agentGw.Close()
+
+	baseRT := runtimeSettingsFromConfig(cfg)
+	agentGw.applyAssignedDomains([]agentDomainConfig{
+		{ID: "dom_a", Domain: "a.example.test"},
+		{ID: "dom_b", Domain: "b.example.test"},
+	}, baseRT, cfg)
+
+	proxyReq := httptest.NewRequest(http.MethodGet, "https://a.example.test/"+upstream.URL+"/library", nil)
+	proxyRec := httptest.NewRecorder()
+	agentGw.ServeHTTP(proxyRec, proxyReq)
+	if proxyRec.Code != http.StatusOK || proxyRec.Body.Len() != len(payload) {
+		t.Fatalf("proxy status=%d len=%d want=%d", proxyRec.Code, proxyRec.Body.Len(), len(payload))
+	}
+
+	// Verify hot-reload preserves existing per-domain Stats counters.
+	agentGw.applyAssignedDomains([]agentDomainConfig{
+		{ID: "dom_a", Domain: "a.example.test"},
+		{ID: "dom_b", Domain: "b.example.test"},
+	}, baseRT, cfg)
+
+	healthARec := httptest.NewRecorder()
+	agentGw.ServeHTTP(healthARec, httptest.NewRequest(http.MethodGet, "https://a.example.test/_gateway/health", nil))
+	var healthA struct {
+		OK   bool `json:"ok"`
+		Live *struct {
+			Domain         string `json:"domain"`
+			DownloadTotal  int64  `json:"download_total"`
+			UploadTotal    int64  `json:"upload_total"`
+			ActiveRequests int64  `json:"active_requests"`
+			WatchingCount  int    `json:"watching_count"`
+		} `json:"live"`
+	}
+	if err := json.NewDecoder(healthARec.Body).Decode(&healthA); err != nil {
+		t.Fatal(err)
+	}
+	if !healthA.OK || healthA.Live == nil || healthA.Live.Domain != "a.example.test" || healthA.Live.DownloadTotal < int64(len(payload)) {
+		t.Fatalf("unexpected domain A live health: %+v (live=%+v)", healthA, healthA.Live)
+	}
+
+	healthBRec := httptest.NewRecorder()
+	agentGw.ServeHTTP(healthBRec, httptest.NewRequest(http.MethodGet, "https://b.example.test/_gateway/health", nil))
+	var healthB struct {
+		Live *struct {
+			Domain        string `json:"domain"`
+			DownloadTotal int64  `json:"download_total"`
+		} `json:"live"`
+	}
+	if err := json.NewDecoder(healthBRec.Body).Decode(&healthB); err != nil {
+		t.Fatal(err)
+	}
+	if healthB.Live == nil || healthB.Live.Domain != "b.example.test" || healthB.Live.DownloadTotal != 0 {
+		t.Fatalf("expected isolated domain B download_total=0, got %+v", healthB.Live)
+	}
+
+	headPingRec := httptest.NewRecorder()
+	agentGw.ServeHTTP(headPingRec, httptest.NewRequest(http.MethodHead, "https://a.example.test/_gateway/health?ping=1", nil))
+	if headPingRec.Code != http.StatusOK || headPingRec.Body.Len() != 0 {
+		t.Fatalf("HEAD ping status=%d bodyLen=%d", headPingRec.Code, headPingRec.Body.Len())
+	}
+
+	ctrlCfg := testConfig()
+	ctrlCfg.Role = RoleController
+	ctrlGw, err := NewChecked(ctrlCfg)
+	if err != nil {
+		t.Fatalf("NewChecked controller: %v", err)
+	}
+	defer ctrlGw.Close()
+	ctrlHealthRec := httptest.NewRecorder()
+	ctrlGw.ServeHTTP(ctrlHealthRec, httptest.NewRequest(http.MethodGet, "https://ctrl.example.test/_gateway/health", nil))
+	var ctrlHealth map[string]any
+	if err := json.NewDecoder(ctrlHealthRec.Body).Decode(&ctrlHealth); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasLive := ctrlHealth["live"]; hasLive {
+		t.Fatalf("controller health must not expose live field, got %+v", ctrlHealth)
+	}
+}
+
+func TestPublicFrontendIncludesDomainLiveCard(t *testing.T) {
+	t.Parallel()
+
+	gateway := New(testConfig())
+	defer gateway.Close()
+
+	rec := httptest.NewRecorder()
+	gateway.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://proxy.test/", nil))
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(body, `id="domain-live-card" aria-label="当前反代域名实时状态">`) || !strings.Contains(body, `id="domain-live-total"`) || !strings.Contains(body, `>实时状态<`) || !strings.Contains(body, `frontend.js?v=2.4.4`) {
+		t.Fatalf("expected non-hidden domain-live-card and frontend.js?v=2.4.4 in homepage HTML")
+	}
+}

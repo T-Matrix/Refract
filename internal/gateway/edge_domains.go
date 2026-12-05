@@ -123,10 +123,12 @@ type edgeDomainsSummary struct {
 type edgeDomainsListResponse struct {
 	CFEnabled           bool                  `json:"cf_enabled"`
 	CFRootDomain        string                `json:"cf_root_domain"`
+	CFZones             []cfZone              `json:"cf_zones,omitempty"`
 	AxisNowEnabled      bool                  `json:"axisnow_enabled"`
 	AxisNowProviderType string                `json:"axisnow_provider_type,omitempty"`
 	AxisNowDefaultZone  string                `json:"axisnow_default_zone,omitempty"`
 	AxisNowProviders    []axisnowProviderInfo `json:"axisnow_providers,omitempty"`
+	AxisNowAccounts     []axisnowAccount      `json:"axisnow_accounts,omitempty"`
 	Summary             edgeDomainsSummary    `json:"summary"`
 	Domains             []edgeDomainView      `json:"domains"`
 }
@@ -772,7 +774,7 @@ func (c *clusterController) domainCertStrategy(dom edgeDomainRecord, cf cloudfla
 	case domainTLSExternal:
 		return "external"
 	default:
-		if cf.Enabled && cf.EncryptedToken != "" && hostnameBelongsToRoot(edgeDomainBaseHost(dom.Domain), cf.RootDomain) {
+		if cf.Enabled && cf.EncryptedToken != "" && cf.MatchesHost(dom.Domain) {
 			return "controller_dns01"
 		}
 		if strings.HasPrefix(dom.Domain, "*.") {
@@ -872,10 +874,32 @@ func (c *clusterController) ListDomainViews(ctx context.Context) (edgeDomainsLis
 		}
 		domCopy := dom
 		domCopy.CertStatus = displayStatus
-		if domCopy.SmartDNS != nil && domCopy.SmartDNS.ProfileID != "" {
-			if sp, ok := smartProfByID[domCopy.SmartDNS.ProfileID]; ok {
-				cp := *domCopy.SmartDNS
-				cp.ProfileName = sp.Name
+		if domCopy.SmartDNS != nil {
+			cp := *domCopy.SmartDNS
+			changedCP := false
+			if cp.ProfileID != "" {
+				if sp, ok := smartProfByID[cp.ProfileID]; ok {
+					cp.ProfileName = sp.Name
+					changedCP = true
+				}
+			}
+			accID := strings.TrimSpace(cp.AccountID)
+			if accID == "" && cp.RoutingDomainUUID != "" {
+				accID = an.PrimaryAccountID()
+			}
+			if accID != "" && cp.AccountName == "" {
+				for _, acc := range an.Accounts {
+					if acc.ID == accID {
+						cp.AccountName = acc.Name
+						if cp.AccountID == "" {
+							cp.AccountID = acc.ID
+						}
+						changedCP = true
+						break
+					}
+				}
+			}
+			if changedCP {
 				domCopy.SmartDNS = &cp
 			}
 		}
@@ -901,14 +925,18 @@ func (c *clusterController) ListDomainViews(ctx context.Context) (edgeDomainsLis
 		})
 	}
 	summary.BoundNodes = len(uniqueBound)
+	sanitizedAN := c.store.BuildSanitizedAxisNowSettings(ctx, an)
+	cfZones := cf.effectiveZones()
 
 	return edgeDomainsListResponse{
 		CFEnabled:           cf.Enabled,
-		CFRootDomain:        cf.RootDomain,
-		AxisNowEnabled:      an.Enabled && an.EncryptedToken != "",
-		AxisNowProviderType: an.DefaultProviderType,
-		AxisNowDefaultZone:  an.DefaultZoneName,
-		AxisNowProviders:    an.CachedProviders,
+		CFRootDomain:        cf.PrimaryZoneName(),
+		CFZones:             cfZones,
+		AxisNowEnabled:      an.HasActiveAccount(),
+		AxisNowProviderType: sanitizedAN.DefaultProviderType,
+		AxisNowDefaultZone:  sanitizedAN.DefaultZoneName,
+		AxisNowProviders:    sanitizedAN.CachedProviders,
+		AxisNowAccounts:     sanitizedAN.Accounts,
 		Summary:             summary,
 		Domains:             views,
 	}, nil
@@ -949,6 +977,37 @@ type edgeDomainMutationRequest struct {
 	SmartDNS      *edgeDomainSmartDNS            `json:"smart_dns,omitempty"`
 }
 
+func validateDomainProxyOverrides(domainPattern string, o *edgeNodeOverrides) error {
+	if o == nil || o.ProxyMode == nil || *o.ProxyMode != domainProxyModeStandard {
+		if o != nil {
+			if o.ProxyMode != nil && *o.ProxyMode == domainProxyModeUniversal {
+				o.ProxyMode = nil
+			}
+			o.UpstreamInsecureTLS = nil
+		}
+		return nil
+	}
+	if o.DefaultUpstream == nil || strings.TrimSpace(*o.DefaultUpstream) == "" {
+		return errors.New("普通反代模式必须填写后端 Emby 服务器地址")
+	}
+	rawUp := strings.TrimSpace(*o.DefaultUpstream)
+	parsed, err := parseHTTPURL(rawUp)
+	if err != nil || parsed.RawQuery != "" || parsed.Fragment != "" || strings.Contains(parsed.Path, "..") {
+		return errors.New("后端 Emby 地址格式无效，仅支持 http:// 或 https:// 开头且不含查询参数")
+	}
+	parsed.Path = strings.TrimRight(parsed.Path, "/")
+	canonical := parsed.String()
+	o.DefaultUpstream = &canonical
+	sameIngressHost := matchEdgeDomainHost(domainPattern, parsed.Hostname())
+	port := effectivePort(parsed)
+	if sameIngressHost && ((strings.EqualFold(parsed.Scheme, "https") && port == "443") || (strings.EqualFold(parsed.Scheme, "http") && port == "80")) {
+		return errors.New("后端 Emby 地址不能指向当前反代域名自身（会导致循环转发）")
+	}
+	// Standard mode locks unsigned dynamic targets at runtime; omit tri-state field for clarity.
+	o.AllowUnsigned = nil
+	return nil
+}
+
 func (a *adminServer) handleEdgeDomains(w http.ResponseWriter, r *http.Request) {
 	if a.gateway.cluster == nil {
 		a.writeError(w, http.StatusServiceUnavailable, "edge controller unavailable")
@@ -972,9 +1031,19 @@ func (a *adminServer) handleEdgeDomains(w http.ResponseWriter, r *http.Request) 
 			a.writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		normalizedReqDomain, normErr := normalizeEdgeDomainPattern(req.Domain)
+		if normErr != nil {
+			a.writeError(w, http.StatusBadRequest, normErr.Error())
+			return
+		}
+		req.Domain = normalizedReqDomain
 		baseRuntime := a.gateway.cluster.globalRuntimeSettings()
 		if err := validateProxyTrustOverrides(&req.Overrides); err != nil {
 			a.writeError(w, http.StatusBadRequest, "invalid CDN real-IP configuration: "+err.Error())
+			return
+		}
+		if err := validateDomainProxyOverrides(normalizedReqDomain, &req.Overrides); err != nil {
+			a.writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		merged := req.Overrides.ApplyTo(baseRuntime)
@@ -1248,9 +1317,18 @@ func (a *adminServer) handleEdgeDomainItem(w http.ResponseWriter, r *http.Reques
 			a.writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		normalizedReqDomain, normErr := normalizeEdgeDomainPattern(req.Domain)
+		if normErr != nil {
+			a.writeError(w, http.StatusBadRequest, normErr.Error())
+			return
+		}
 		baseRuntime := a.gateway.cluster.globalRuntimeSettings()
 		if err := validateProxyTrustOverrides(&req.Overrides); err != nil {
 			a.writeError(w, http.StatusBadRequest, "invalid CDN real-IP configuration: "+err.Error())
+			return
+		}
+		if err := validateDomainProxyOverrides(normalizedReqDomain, &req.Overrides); err != nil {
+			a.writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		merged := req.Overrides.ApplyTo(baseRuntime)
@@ -1310,11 +1388,6 @@ func (a *adminServer) handleEdgeDomainItem(w http.ResponseWriter, r *http.Reques
 		normNodeLimits := normalizeDomainNodeLimits(req.NodeLimits, nodeIDs)
 		if err := validateDomainNodeLimits(baseRuntime, req.Overrides, normNodeLimits); err != nil {
 			a.writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		normalizedReqDomain, normErr := normalizeEdgeDomainPattern(req.Domain)
-		if normErr != nil {
-			a.writeError(w, http.StatusBadRequest, normErr.Error())
 			return
 		}
 		domainRenamed := !strings.EqualFold(existing.Domain, normalizedReqDomain)

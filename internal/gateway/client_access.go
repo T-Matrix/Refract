@@ -209,27 +209,41 @@ func (s *telemetryStore) SaveClientAccessPolicy(ctx context.Context, policy clie
 	return normalized, err
 }
 
-func (s *telemetryStore) RecentIPCountries(ctx context.Context, limit int) map[string]string {
+func (s *telemetryStore) RecentIPGeo(ctx context.Context, limit int) (map[string]string, map[string]string) {
 	if s == nil {
-		return nil
+		return nil, nil
 	}
 	if limit <= 0 || limit > 5000 {
 		limit = 2000
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT ip, country_code FROM geo_ip_cache WHERE country_code != '' ORDER BY looked_up DESC LIMIT ?`, limit)
+		`SELECT ip, country_code, region FROM geo_ip_cache WHERE country_code != '' ORDER BY looked_up DESC LIMIT ?`, limit)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	defer rows.Close()
-	result := make(map[string]string)
+	countries := make(map[string]string)
+	regions := make(map[string]string)
 	for rows.Next() {
-		var ip, code string
-		if err := rows.Scan(&ip, &code); err == nil && ip != "" && code != "" {
-			result[ip] = strings.ToUpper(strings.TrimSpace(code))
+		var ip, code, region string
+		if err := rows.Scan(&ip, &code, &region); err == nil && ip != "" && code != "" {
+			normCode := strings.ToUpper(strings.TrimSpace(code))
+			countries[ip] = normCode
+			reg := strings.TrimSpace(region)
+			if normCode == "CN" && reg != "" {
+				reg = normalizeChinaRegion(reg)
+			}
+			if reg != "" {
+				regions[ip] = reg
+			}
 		}
 	}
-	return result
+	return countries, regions
+}
+
+func (s *telemetryStore) RecentIPCountries(ctx context.Context, limit int) map[string]string {
+	countries, _ := s.RecentIPGeo(ctx, limit)
+	return countries
 }
 
 func (a *adminServer) handleClientAccessPolicy(w http.ResponseWriter, r *http.Request) {

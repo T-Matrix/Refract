@@ -12,6 +12,8 @@ import (
 	"time"
 )
 
+const defaultStreamWriteStallTimeout = 90 * time.Second
+
 type connectionFlow struct {
 	id            string
 	started       time.Time
@@ -35,6 +37,35 @@ type connectionFlow struct {
 	downloadRate  atomic.Int64
 	lastUpload    int64
 	lastDownload  int64
+	inWrite       atomic.Bool
+	writeEntered  atomic.Int64
+	stallCanceled atomic.Bool
+}
+
+func (f *connectionFlow) BeginWrite() {
+	if f == nil {
+		return
+	}
+	f.writeEntered.Store(time.Now().UnixNano())
+	f.inWrite.Store(true)
+}
+
+func (f *connectionFlow) EndWrite() {
+	if f == nil {
+		return
+	}
+	f.inWrite.Store(false)
+}
+
+func (f *connectionFlow) StalledWriteDuration(now time.Time) time.Duration {
+	if f == nil || !f.inWrite.Load() {
+		return 0
+	}
+	entered := f.writeEntered.Load()
+	if entered <= 0 {
+		return 0
+	}
+	return max(0, now.Sub(time.Unix(0, entered)))
 }
 
 func (f *connectionFlow) SetMediaInfo(title, subtitle string) {
@@ -89,18 +120,27 @@ type activeTargetTraffic struct {
 }
 
 type connectionTracker struct {
-	mu        sync.RWMutex
-	items     map[string]*connectionFlow
-	sequence  atomic.Uint64
-	stop      chan struct{}
-	done      chan struct{}
-	closeOnce sync.Once
+	mu                sync.RWMutex
+	items             map[string]*connectionFlow
+	sequence          atomic.Uint64
+	writeStallTimeout atomic.Int64
+	stop              chan struct{}
+	done              chan struct{}
+	closeOnce         sync.Once
 }
 
 func newConnectionTracker() *connectionTracker {
 	tracker := &connectionTracker{items: make(map[string]*connectionFlow), stop: make(chan struct{}), done: make(chan struct{})}
+	tracker.writeStallTimeout.Store(int64(defaultStreamWriteStallTimeout))
 	go tracker.run()
 	return tracker
+}
+
+func (t *connectionTracker) SetWriteStallTimeout(d time.Duration) {
+	if t == nil {
+		return
+	}
+	t.writeStallTimeout.Store(int64(max(0, d)))
 }
 
 func (t *connectionTracker) run() {
@@ -116,11 +156,16 @@ func (t *connectionTracker) run() {
 				items = append(items, item)
 			}
 			t.mu.RUnlock()
+			now := time.Now()
+			stallLimit := time.Duration(t.writeStallTimeout.Load())
 			for _, item := range items {
 				upload, download := item.uploadTotal.Load(), item.downloadTotal.Load()
 				item.uploadRate.Store(max(0, upload-item.lastUpload))
 				item.downloadRate.Store(max(0, download-item.lastDownload))
 				item.lastUpload, item.lastDownload = upload, download
+				if stallLimit > 0 && item.StalledWriteDuration(now) >= stallLimit && item.stallCanceled.CompareAndSwap(false, true) && item.cancel != nil {
+					item.cancel()
+				}
 			}
 		case <-t.stop:
 			return
@@ -135,7 +180,9 @@ func (t *connectionTracker) Close() {
 	t.closeOnce.Do(func() {
 		t.mu.Lock()
 		for _, item := range t.items {
-			item.cancel()
+			if item != nil && item.cancel != nil {
+				item.cancel()
+			}
 		}
 		t.mu.Unlock()
 		close(t.stop)
@@ -178,7 +225,7 @@ func (t *connectionTracker) CancelDisallowedPlayers(policy *playerPolicy) int {
 	t.mu.RLock()
 	cancels := make([]context.CancelFunc, 0)
 	for _, flow := range t.items {
-		if !policy.AllowsClient(flow.clientName) {
+		if flow != nil && !policy.AllowsClient(flow.clientName) && flow.cancel != nil {
 			cancels = append(cancels, flow.cancel)
 		}
 	}
@@ -205,7 +252,7 @@ func (t *connectionTracker) Cancel(id string) bool {
 	t.mu.RLock()
 	flow := t.items[id]
 	t.mu.RUnlock()
-	if flow == nil {
+	if flow == nil || flow.cancel == nil {
 		return false
 	}
 	flow.cancel()
@@ -252,7 +299,9 @@ func (t *connectionTracker) CancelAll() int {
 	t.mu.RLock()
 	cancels := make([]context.CancelFunc, 0, len(t.items))
 	for _, flow := range t.items {
-		cancels = append(cancels, flow.cancel)
+		if flow != nil && flow.cancel != nil {
+			cancels = append(cancels, flow.cancel)
+		}
 	}
 	t.mu.RUnlock()
 	for _, cancel := range cancels {

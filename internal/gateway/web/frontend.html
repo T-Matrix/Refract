@@ -8,8 +8,8 @@
     <title>Refract · 通用反向代理</title>
     <link rel="icon" href="/_gateway/avatar">
     <link rel="apple-touch-icon" href="/_gateway/avatar">
-    <link rel="stylesheet" href="/_gateway/assets/frontend.css?v=2.2.6">
-    <script src="/_gateway/assets/frontend.js?v=2.2.6" defer></script>
+    <link rel="stylesheet" href="/_gateway/assets/frontend.css?v=2.4.4">
+    <script src="/_gateway/assets/frontend.js?v=2.4.4" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -28,7 +28,7 @@
             <img src="/_gateway/avatar" alt="" width="32" height="32">
           </span>
           <span class="brand-name">Refract</span>
-          <span class="brand-ver" id="gateway-version">v2.0.0-beta.1</span>
+          <span class="brand-ver" id="gateway-version">v2.0.0</span>
         </a>
 
         <nav class="header-nav" aria-label="页面导航">
@@ -318,7 +318,7 @@
                 <div class="mode-switch" id="mode-switch" role="tablist" aria-label="代理接入模式">
                   <span class="mode-indicator" id="mode-indicator" aria-hidden="true"></span>
                   <button class="active" type="button" data-mode="full" role="tab" aria-selected="true">完整源站（多后端）</button>
-                  <button type="button" data-mode="direct" role="tab" aria-selected="false">默认上游（直连）</button>
+                  <button type="button" data-mode="direct" role="tab" aria-selected="false" hidden disabled>默认上游（直连）</button>
                 </div>
 
                 <div class="preset-row" id="preset-row" aria-label="快捷示例预设">
@@ -384,6 +384,39 @@
                 </button>
               </div>
               <p class="copy-feedback" id="copy-feedback" role="status" aria-live="polite"></p>
+            </div>
+          </section>
+
+          <!-- Per-Domain Live Telemetry Card (Visible only on Agent / Standalone proxy domains, hidden on Controller) -->
+          <section class="domain-live-card" id="domain-live-card" aria-label="当前反代域名实时状态">
+            <div class="domain-live-head">
+              <div class="domain-live-title">
+                <span class="domain-live-dot" aria-hidden="true"></span>
+                <strong id="domain-live-host">实时状态</strong>
+                <span class="domain-live-proto" id="domain-live-proto" hidden>HTTP/3</span>
+              </div>
+              <div class="domain-live-meta">
+                <span id="domain-live-uptime">运行中</span>
+                <button class="domain-live-ping-btn" id="domain-live-reping" type="button">测延迟</button>
+              </div>
+            </div>
+            <div class="domain-live-grid">
+              <div class="domain-live-tile">
+                <span class="domain-live-label">实时速度</span>
+                <strong class="domain-live-val" id="domain-live-down">0 B/s</strong>
+              </div>
+              <div class="domain-live-tile">
+                <span class="domain-live-label">正在播放</span>
+                <strong class="domain-live-val" id="domain-live-watching">0 播放中</strong>
+              </div>
+              <div class="domain-live-tile">
+                <span class="domain-live-label">累计流量</span>
+                <strong class="domain-live-val" id="domain-live-total">0 B</strong>
+              </div>
+              <div class="domain-live-tile">
+                <span class="domain-live-label">当前延迟</span>
+                <strong class="domain-live-val" id="domain-live-rtt">—</strong>
+              </div>
             </div>
           </section>
 

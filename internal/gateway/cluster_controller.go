@@ -3,6 +3,7 @@ package gateway
 import (
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -57,13 +58,15 @@ type clusterController struct {
 	live        map[string]*edgeNodeLiveState
 	subscribers map[string]map[chan agentSSEEvent]struct{}
 
-	monitorMu      sync.Mutex
-	offlineAlerted map[string]bool
-	tlsAlerted     map[string]time.Time
-	hbDNSSyncBusy  atomic.Bool
-	hbDNSSyncDirty atomic.Bool
-	hbDNSSyncMu    sync.Mutex
-	hbDNSSyncNodes map[string]edgeNodeRecord
+	monitorMu           sync.Mutex
+	offlineAlerted      map[string]bool
+	tlsAlerted          map[string]time.Time
+	hbDNSSyncActive     bool
+	hbDNSSyncMu         sync.Mutex
+	hbDNSSyncNodes      map[string]edgeNodeRecord
+	lastGeoNotifyUnix   atomic.Int64
+	geoNotifyMu         sync.Mutex
+	geoNotifyTimer      *time.Timer
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -79,18 +82,18 @@ func newClusterController(gateway *Gateway, store *telemetryStore) *clusterContr
 	store.MigrateLegacyNodeDomains(context.Background())
 
 	c := &clusterController{
-		gateway:        gateway,
-		store:          store,
-		discovery:      discovery,
-		certCipher:     certCipher,
-		acme:           acmeIssuer,
-		live:           make(map[string]*edgeNodeLiveState),
-		subscribers:    make(map[string]map[chan agentSSEEvent]struct{}),
-		offlineAlerted: make(map[string]bool),
-		tlsAlerted:     make(map[string]time.Time),
-		hbDNSSyncNodes: make(map[string]edgeNodeRecord),
-		ctx:            ctx,
-		cancel:         cancel,
+		gateway:             gateway,
+		store:               store,
+		discovery:           discovery,
+		certCipher:          certCipher,
+		acme:                acmeIssuer,
+		live:                make(map[string]*edgeNodeLiveState),
+		subscribers:         make(map[string]map[chan agentSSEEvent]struct{}),
+		offlineAlerted:      make(map[string]bool),
+		tlsAlerted:          make(map[string]time.Time),
+		hbDNSSyncNodes:      make(map[string]edgeNodeRecord),
+		ctx:                 ctx,
+		cancel:              cancel,
 	}
 	c.revision.Store(time.Now().Unix())
 	c.wg.Add(1)
@@ -140,18 +143,37 @@ func (c *clusterController) triggerDomainBackgroundTasks(dom edgeDomainRecord, o
 	if c.acme != nil && dom.Enabled && dom.TLSMode == domainTLSAuto && len(dom.NodeIDs) > 0 && dom.CertPEM == "" {
 		cf := c.store.LoadCloudflareDNS(context.Background())
 		if cf.Enabled && cf.EncryptedToken != "" {
-			if cf.RootDomain == "" && cf.ZoneID != "" && c.gateway.cloudflare != nil {
-				resolveCtx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
-				if resolved, _, rErr := c.gateway.cloudflare.activeCredentials(resolveCtx); rErr == nil && resolved.RootDomain != "" {
-					cf = resolved
-				}
-				cancel()
-			}
-			if hostnameBelongsToRoot(edgeDomainBaseHost(dom.Domain), cf.RootDomain) {
+			if cf.MatchesHost(dom.Domain) {
 				_ = c.acme.StartIssuanceAsync(dom.ID)
+			} else if c.gateway.cloudflare != nil {
+				domID, domHost := dom.ID, dom.Domain
+				c.runTracked(func() {
+					resolveCtx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
+					defer cancel()
+					if _, _, _, rErr := c.gateway.cloudflare.ResolveZoneForHost(resolveCtx, domHost); rErr == nil {
+						_ = c.acme.StartIssuanceAsync(domID)
+					}
+				})
 			}
 		}
 	}
+}
+
+// CloseSSE closes active agent SSE event streams without cancelling background loops
+// or closing SQLite so in-flight HTTP requests can finish cleanly during shutdown.
+func (c *clusterController) CloseSSE() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.closed = true
+	for nodeID, subs := range c.subscribers {
+		for ch := range subs {
+			close(ch)
+		}
+		delete(c.subscribers, nodeID)
+	}
+	c.mu.Unlock()
 }
 
 func (c *clusterController) Close() {
@@ -159,15 +181,7 @@ func (c *clusterController) Close() {
 		return
 	}
 	c.closeOnce.Do(func() {
-		c.mu.Lock()
-		c.closed = true
-		for nodeID, subs := range c.subscribers {
-			for ch := range subs {
-				close(ch)
-			}
-			delete(c.subscribers, nodeID)
-		}
-		c.mu.Unlock()
+		c.CloseSSE()
 		c.cancel()
 		c.wg.Wait()
 	})
@@ -189,6 +203,15 @@ func (c *clusterController) runMonitorLoop() {
 	}
 }
 
+type pendingAlert struct {
+	kind        string
+	title       string
+	lines       []string
+	offlineNode string
+	tlsKey      string
+	tlsAt       time.Time
+}
+
 func (c *clusterController) EvaluateMonitorCycle(ctx context.Context, now time.Time) {
 	if c == nil || c.store == nil {
 		return
@@ -201,15 +224,6 @@ func (c *clusterController) EvaluateMonitorCycle(ctx context.Context, now time.T
 	offlineThreshold := time.Duration(alerts.OfflineThresholdSec) * time.Second
 	if offlineThreshold < 15*time.Second {
 		offlineThreshold = 60 * time.Second
-	}
-
-	type pendingAlert struct {
-		kind        string
-		title       string
-		lines       []string
-		offlineNode string
-		tlsKey      string
-		tlsAt       time.Time
 	}
 	var pendingAlerts []pendingAlert
 
@@ -657,9 +671,13 @@ func (c *clusterController) CancelRemotePlayback(nodeID, sessionKey, flowID stri
 		stampedKey = nodeID + "|" + agentSessionKey
 	}
 
-	var targetClientIP, targetUpstreamHost, targetItemID string
+	var targetClientIP, targetDeviceID, targetUpstreamHost, targetItemID string
 	if parts := strings.SplitN(agentSessionKey, "|", 4); len(parts) == 4 {
-		targetClientIP = normalizeTelemetryClientIP(parts[0])
+		if parts[0] == playbackDeviceSessionKeyPrefix {
+			targetDeviceID = strings.TrimSpace(parts[1])
+		} else {
+			targetClientIP = normalizeTelemetryClientIP(parts[0])
+		}
 		targetUpstreamHost = strings.TrimSpace(parts[2])
 		targetItemID = strings.TrimSpace(parts[3])
 	}
@@ -676,6 +694,9 @@ func (c *clusterController) CancelRemotePlayback(nodeID, sessionKey, flowID stri
 			(flowID != "" && pb.FlowID == flowID) {
 			if pb.ClientIP != "" {
 				targetClientIP = normalizeTelemetryClientIP(pb.ClientIP)
+			}
+			if pb.DeviceID != "" {
+				targetDeviceID = strings.TrimSpace(pb.DeviceID)
 			}
 			if pb.UpstreamHost != "" {
 				targetUpstreamHost = strings.TrimSpace(pb.UpstreamHost)
@@ -707,7 +728,11 @@ func (c *clusterController) CancelRemotePlayback(nodeID, sessionKey, flowID stri
 			normalizeTelemetryClientIP(pb.ClientIP) == targetClientIP &&
 			strings.EqualFold(pb.UpstreamHost, targetUpstreamHost) &&
 			pb.ItemID == targetItemID
-		if sameKey || sameStream {
+		sameDevice := targetDeviceID != "" && targetUpstreamHost != "" && targetItemID != "" &&
+			pb.DeviceID == targetDeviceID &&
+			strings.EqualFold(pb.UpstreamHost, targetUpstreamHost) &&
+			pb.ItemID == targetItemID
+		if sameKey || sameStream || sameDevice {
 			continue
 		}
 		filteredPB = append(filteredPB, pb)
@@ -937,8 +962,8 @@ func (c *clusterController) buildConfigBundle(ctx context.Context, node edgeNode
 							item.KeyPEM = keyPEM
 							item.CertNotAfter = dom.CertNotAfter
 						}
-					} else if cfStored.Enabled && cfStored.EncryptedToken != "" && hostnameBelongsToRoot(edgeDomainBaseHost(dom.Domain), cfStored.RootDomain) {
-						// Controller ACME DNS-01 owns issuance for this domain; never tell agents to race HTTP-01.
+					} else if dom.CertStatus == "issuing" || strings.HasPrefix(dom.Domain, "*.") || (cfStored.Enabled && cfStored.EncryptedToken != "" && cfStored.MatchesHost(dom.Domain)) {
+						// Controller ACME DNS-01 or wildcard cert owns issuance; never tell agents to race HTTP-01.
 						item.TLSMode = "external"
 					}
 				}
@@ -948,8 +973,13 @@ func (c *clusterController) buildConfigBundle(ctx context.Context, node edgeNode
 	}
 
 	var ipCountries map[string]string
+	var ipRegions map[string]string
 	if ((clientAccess.GeoMode != "" && clientAccess.GeoMode != proxyModeOff) || wafNeedsGeo) && c.store != nil {
-		ipCountries = c.store.RecentIPCountries(ctx, 2000)
+		ipCountries, ipRegions = c.store.RecentIPGeo(ctx, 2000)
+	}
+	var userBans []playbackUserBanRecord
+	if c.store != nil {
+		userBans, _ = c.store.ListPlaybackUserBans(ctx)
 	}
 
 	portalEnabled := c.gateway.publicPortal.Load()
@@ -971,9 +1001,11 @@ func (c *clusterController) buildConfigBundle(ctx context.Context, node edgeNode
 			ScheduleStart:   policy.ScheduleStart,
 			ScheduleEnd:     policy.ScheduleEnd,
 		},
-		Domains:        assignedDomains,
-		GlobalWAFRules: globalWAFRules,
-		IPCountries:    ipCountries,
+		Domains:          assignedDomains,
+		GlobalWAFRules:   globalWAFRules,
+		IPCountries:      ipCountries,
+		IPRegions:        ipRegions,
+		PlaybackUserBans: userBans,
 	}
 	digest, err := computeAgentConfigSHA256(payload)
 	if err != nil {
@@ -1197,6 +1229,7 @@ func (c *clusterController) PublicNodes(ctx context.Context) ([]publicEdgeNode, 
 	onlineMap := make(map[string]bool, len(records))
 	activeMap := make(map[string]int64, len(records))
 	liveSeenMap := make(map[string]int64, len(records))
+	http3Map := make(map[string]bool, len(records))
 	for _, node := range records {
 		nodeMap[node.ID] = node
 		if node.TokenHash == "" || node.Draining {
@@ -1210,6 +1243,7 @@ func (c *clusterController) PublicNodes(ctx context.Context) ([]publicEdgeNode, 
 		c.mu.RLock()
 		if state := c.live[node.ID]; state != nil {
 			activeMap[node.ID] = state.metrics.ActiveRequests
+			http3Map[node.ID] = state.metrics.HTTP3Active
 			if state.lastSeen.Unix() > liveSeenMap[node.ID] {
 				liveSeenMap[node.ID] = state.lastSeen.Unix()
 			}
@@ -1241,6 +1275,7 @@ func (c *clusterController) PublicNodes(ctx context.Context) ([]publicEdgeNode, 
 			groupName := ""
 			version := ""
 			var lastSeen int64
+			hasHTTP3 := false
 			for _, nid := range dom.NodeIDs {
 				n, ok := nodeMap[nid]
 				if !ok {
@@ -1252,6 +1287,9 @@ func (c *clusterController) PublicNodes(ctx context.Context) ([]publicEdgeNode, 
 				}
 				healthy++
 				totalActive += activeMap[nid]
+				if http3Map[nid] {
+					hasHTTP3 = true
+				}
 				if groupName == "" {
 					groupName = n.GroupName
 				}
@@ -1288,6 +1326,7 @@ func (c *clusterController) PublicNodes(ctx context.Context) ([]publicEdgeNode, 
 				Version:            version,
 				LastSeen:           lastSeen,
 				HasDefaultUpstream: strings.TrimSpace(effRuntime.DefaultUpstream) != "",
+				HTTP3:              hasHTTP3,
 			})
 		}
 	}
@@ -1512,20 +1551,28 @@ func (c *clusterController) HandleAgentAPI(w http.ResponseWriter, r *http.Reques
 	return true
 }
 
-func (c *clusterController) authenticateAgent(r *http.Request) (edgeNodeRecord, bool) {
+func (c *clusterController) authenticateAgentWithStatus(r *http.Request) (edgeNodeRecord, int) {
 	header := strings.TrimSpace(r.Header.Get("Authorization"))
 	if !strings.HasPrefix(header, "Bearer ") {
-		return edgeNodeRecord{}, false
+		return edgeNodeRecord{}, http.StatusUnauthorized
 	}
 	token := strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
 	if len(token) < 16 {
-		return edgeNodeRecord{}, false
+		return edgeNodeRecord{}, http.StatusUnauthorized
 	}
 	node, err := c.store.FindEdgeNodeByTokenHash(r.Context(), hashAgentToken(token))
 	if err != nil {
-		return edgeNodeRecord{}, false
+		if errors.Is(err, sql.ErrNoRows) {
+			return edgeNodeRecord{}, http.StatusUnauthorized
+		}
+		return edgeNodeRecord{}, http.StatusServiceUnavailable
 	}
-	return node, true
+	return node, http.StatusOK
+}
+
+func (c *clusterController) authenticateAgent(r *http.Request) (edgeNodeRecord, bool) {
+	node, status := c.authenticateAgentWithStatus(r)
+	return node, status == http.StatusOK
 }
 
 func (c *clusterController) handleAgentEnroll(w http.ResponseWriter, r *http.Request) {
@@ -1595,9 +1642,13 @@ func (c *clusterController) handleAgentConfig(w http.ResponseWriter, r *http.Req
 		writeGatewayError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	node, ok := c.authenticateAgent(r)
-	if !ok {
-		writeGatewayError(w, http.StatusUnauthorized, "invalid agent credentials")
+	node, authStatus := c.authenticateAgentWithStatus(r)
+	if authStatus != http.StatusOK {
+		msg := "invalid agent credentials"
+		if authStatus == http.StatusServiceUnavailable {
+			msg = "controller database temporarily unavailable"
+		}
+		writeGatewayError(w, authStatus, msg)
 		return
 	}
 	bundle, err := c.buildConfigBundle(r.Context(), node)
@@ -1610,8 +1661,18 @@ func (c *clusterController) handleAgentConfig(w http.ResponseWriter, r *http.Req
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
+	raw, err := json.Marshal(bundle)
+	if err != nil {
+		writeGatewayError(w, http.StatusInternalServerError, "failed to encode node config")
+		return
+	}
+	wireSum := sha256.Sum256(raw)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("ETag", `"`+bundle.SHA256+`"`)
-	writeJSON(w, http.StatusOK, bundle)
+	w.Header().Set("X-Refract-Config-SHA256", hex.EncodeToString(wireSum[:]))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
 }
 
 func (c *clusterController) handleAgentEvents(w http.ResponseWriter, r *http.Request) {
@@ -1620,9 +1681,13 @@ func (c *clusterController) handleAgentEvents(w http.ResponseWriter, r *http.Req
 		writeGatewayError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	node, ok := c.authenticateAgent(r)
-	if !ok {
-		writeGatewayError(w, http.StatusUnauthorized, "invalid agent credentials")
+	node, authStatus := c.authenticateAgentWithStatus(r)
+	if authStatus != http.StatusOK {
+		msg := "invalid agent credentials"
+		if authStatus == http.StatusServiceUnavailable {
+			msg = "controller database temporarily unavailable"
+		}
+		writeGatewayError(w, authStatus, msg)
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -1708,9 +1773,13 @@ func (c *clusterController) handleAgentHeartbeat(w http.ResponseWriter, r *http.
 		writeGatewayError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	node, ok := c.authenticateAgent(r)
-	if !ok {
-		writeGatewayError(w, http.StatusUnauthorized, "invalid agent credentials")
+	node, authStatus := c.authenticateAgentWithStatus(r)
+	if authStatus != http.StatusOK {
+		msg := "invalid agent credentials"
+		if authStatus == http.StatusServiceUnavailable {
+			msg = "controller database temporarily unavailable"
+		}
+		writeGatewayError(w, authStatus, msg)
 		return
 	}
 	var req agentHeartbeatRequest
@@ -1817,19 +1886,27 @@ func (c *clusterController) handleAgentHeartbeat(w http.ResponseWriter, r *http.
 		}
 		c.hbDNSSyncMu.Lock()
 		c.hbDNSSyncNodes[updatedNode.ID] = updatedNode
+		startWorker := !c.hbDNSSyncActive
+		if startWorker {
+			c.hbDNSSyncActive = true
+		}
 		c.hbDNSSyncMu.Unlock()
-		c.hbDNSSyncDirty.Store(true)
-		if c.hbDNSSyncBusy.CompareAndSwap(false, true) {
+		if startWorker {
 			c.runTracked(func() {
-				defer c.hbDNSSyncBusy.Store(false)
-				for c.hbDNSSyncDirty.Swap(false) {
+				for {
 					c.hbDNSSyncMu.Lock()
+					if len(c.hbDNSSyncNodes) == 0 {
+						c.hbDNSSyncActive = false
+						c.hbDNSSyncMu.Unlock()
+						return
+					}
 					batchNodes := make([]edgeNodeRecord, 0, len(c.hbDNSSyncNodes))
 					for id, nRec := range c.hbDNSSyncNodes {
 						batchNodes = append(batchNodes, nRec)
 						delete(c.hbDNSSyncNodes, id)
 					}
 					c.hbDNSSyncMu.Unlock()
+
 					syncCtx, cancel := context.WithTimeout(c.ctx, 20*time.Second)
 					if c.gateway.cloudflare != nil {
 						for _, nCopy := range batchNodes {
@@ -1872,9 +1949,13 @@ func (c *clusterController) handleAgentTelemetry(w http.ResponseWriter, r *http.
 		writeGatewayError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	node, ok := c.authenticateAgent(r)
-	if !ok {
-		writeGatewayError(w, http.StatusUnauthorized, "invalid agent credentials")
+	node, authStatus := c.authenticateAgentWithStatus(r)
+	if authStatus != http.StatusOK {
+		msg := "invalid agent credentials"
+		if authStatus == http.StatusServiceUnavailable {
+			msg = "controller database temporarily unavailable"
+		}
+		writeGatewayError(w, authStatus, msg)
 		return
 	}
 	var reader io.Reader = http.MaxBytesReader(w, r.Body, maxAgentTelemetryBodyBytes)
@@ -2125,10 +2206,18 @@ func (a *adminServer) handleEdgeNodes(w http.ResponseWriter, r *http.Request) {
 			a.writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if err := validateProxyTrustOverrides(&req.Overrides); err != nil {
+			a.writeError(w, http.StatusBadRequest, "invalid node proxy overrides: "+err.Error())
+			return
+		}
 		// Validate merged overrides against runtime config validation rules.
 		merged := req.Overrides.ApplyTo(a.gateway.cluster.globalRuntimeSettings())
 		if _, _, err := applyRuntimeSettings(Config{}, merged); err != nil {
 			a.writeError(w, http.StatusBadRequest, "invalid node runtime overrides: "+err.Error())
+			return
+		}
+		if req.Overrides.ProxyMode != nil && *req.Overrides.ProxyMode == domainProxyModeStandard && strings.TrimSpace(merged.DefaultUpstream) == "" {
+			a.writeError(w, http.StatusBadRequest, "standard proxy mode requires default_upstream")
 			return
 		}
 		visible := true
@@ -2316,9 +2405,17 @@ func (a *adminServer) handleEdgeNodeItem(w http.ResponseWriter, r *http.Request)
 			a.writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if err := validateProxyTrustOverrides(&req.Overrides); err != nil {
+			a.writeError(w, http.StatusBadRequest, "invalid node proxy overrides: "+err.Error())
+			return
+		}
 		merged := req.Overrides.ApplyTo(a.gateway.cluster.globalRuntimeSettings())
 		if _, _, err := applyRuntimeSettings(Config{}, merged); err != nil {
 			a.writeError(w, http.StatusBadRequest, "invalid node runtime overrides: "+err.Error())
+			return
+		}
+		if req.Overrides.ProxyMode != nil && *req.Overrides.ProxyMode == domainProxyModeStandard && strings.TrimSpace(merged.DefaultUpstream) == "" {
+			a.writeError(w, http.StatusBadRequest, "standard proxy mode requires default_upstream")
 			return
 		}
 		previous, prevErr := a.store.GetEdgeNode(r.Context(), nodeID)
@@ -2434,4 +2531,143 @@ func (a *adminServer) handleEdgeNodeItem(w http.ResponseWriter, r *http.Request)
 	default:
 		a.methodNotAllowed(w, http.MethodGet+", "+http.MethodPut+", "+http.MethodDelete)
 	}
+}
+
+func (c *clusterController) TerminateUserSessions(ctx context.Context, userName string) int {
+	return c.TerminateUserSessionsOnHost(ctx, userName, "*")
+}
+
+func (c *clusterController) TerminateUserSessionsOnHost(ctx context.Context, userName, upstreamHost string) int {
+	if c == nil || strings.TrimSpace(userName) == "" {
+		return 0
+	}
+	host := normalizeBanUpstreamHost(upstreamHost)
+	active := c.AggregatePlaybacks(ctx, nil, "")
+	terminated := 0
+	for _, pb := range active {
+		if !strings.EqualFold(strings.TrimSpace(pb.UserName), strings.TrimSpace(userName)) || pb.NodeID == "" {
+			continue
+		}
+		if host != "*" && !samePlaybackHost(host, pb.UpstreamHost) {
+			continue
+		}
+		if c.CancelRemotePlayback(pb.NodeID, pb.SessionKey, pb.FlowID) {
+			terminated++
+		}
+	}
+	return terminated
+}
+
+func (c *clusterController) NotifyGeoUpdated(ctx context.Context) {
+	if c == nil || c.store == nil {
+		return
+	}
+	needSync := false
+	if c.gateway != nil {
+		if pol := c.gateway.policy.Load(); pol != nil && pol.ClientAccess.GeoMode != "" && pol.ClientAccess.GeoMode != proxyModeOff {
+			needSync = true
+		}
+	}
+	if !needSync {
+		if rules, err := c.store.ListWAFRules(ctx); err == nil {
+			for _, r := range rules {
+				if !r.Enabled {
+					continue
+				}
+				for _, n := range r.Graph.Nodes {
+					if n.Type == wafNodeGeoMatch {
+						needSync = true
+						break
+					}
+				}
+				if needSync {
+					break
+				}
+			}
+		}
+	}
+	if !needSync {
+		return
+	}
+	now := time.Now().Unix()
+	prev := c.lastGeoNotifyUnix.Load()
+	if now-prev < 15 || !c.lastGeoNotifyUnix.CompareAndSwap(prev, now) {
+		c.geoNotifyMu.Lock()
+		if c.geoNotifyTimer == nil && c.ctx.Err() == nil {
+			wait := max(time.Second, time.Duration(15-(now-prev))*time.Second)
+			c.geoNotifyTimer = time.AfterFunc(wait, func() {
+				c.geoNotifyMu.Lock()
+				c.geoNotifyTimer = nil
+				c.geoNotifyMu.Unlock()
+				if c.ctx.Err() == nil {
+					c.lastGeoNotifyUnix.Store(time.Now().Unix())
+					c.NotifyConfigChanged("")
+				}
+			})
+		}
+		c.geoNotifyMu.Unlock()
+		return
+	}
+	c.geoNotifyMu.Lock()
+	if c.geoNotifyTimer != nil {
+		c.geoNotifyTimer.Stop()
+		c.geoNotifyTimer = nil
+	}
+	c.geoNotifyMu.Unlock()
+	c.NotifyConfigChanged("")
+}
+
+func (c *clusterController) AggregateImageCache(local imageCacheStats, configEnabled bool) imageCacheStats {
+	out := local
+	if configEnabled {
+		out.Enabled = true
+	}
+	if c == nil {
+		return out
+	}
+	now := time.Now()
+	c.mu.RLock()
+	for _, state := range c.live {
+		if state == nil || now.Sub(state.lastSeen) > edgeNodeOnlineThresholdSeconds*time.Second || state.metrics.ImageCache == nil {
+			continue
+		}
+		ic := state.metrics.ImageCache
+		out.Enabled = out.Enabled || ic.Enabled
+		out.Hits += ic.Hits
+		out.Misses += ic.Misses
+		out.Entries += ic.Entries
+		out.UsedBytes += ic.UsedBytes
+		out.MaxBytes += ic.MaxBytes
+		out.SavedBytes += ic.SavedBytes
+		out.NotModifiedHits += ic.NotModifiedHits
+		out.SavedOutboundBytes += ic.SavedOutboundBytes
+	}
+	c.mu.RUnlock()
+	return out
+}
+
+func (c *clusterController) broadcastOrQueueCommand(event agentSSEEvent) int {
+	if c == nil {
+		return 0
+	}
+	sent := c.publish("", event)
+	c.mu.Lock()
+	for nodeID, state := range c.live {
+		if state == nil || time.Since(state.lastSeen) > edgeNodeOnlineThresholdSeconds*time.Second {
+			continue
+		}
+		if len(c.subscribers[nodeID]) > 0 {
+			continue
+		}
+		state.commands = append(state.commands, queuedAgentCommand{event: event, createdAt: time.Now()})
+		if len(state.commands) > 64 {
+			state.commands = state.commands[len(state.commands)-64:]
+		}
+	}
+	c.mu.Unlock()
+	return sent
+}
+
+func (c *clusterController) PurgeAllImageCaches() int {
+	return c.broadcastOrQueueCommand(agentSSEEvent{Type: "purge_image_cache"})
 }

@@ -624,3 +624,214 @@ func TestDynamicTargetDeviceIdentityCaseInsensitive(t *testing.T) {
 		t.Fatalf("unexpected target device identity: %+v", id)
 	}
 }
+
+func TestWAFGeoMatchChinaProvinces(t *testing.T) {
+	// 1. Province-only rule (广东, 福建) + HK combined rule
+	rec, compiled, err := normalizeAndCompileWAFRule(wafRuleRecord{
+		ID: "waf_prov", Name: "Province Filter", Enabled: true,
+		Graph: wafRuleGraph{
+			Nodes: []wafGraphNode{
+				{ID: "s", Type: wafNodeStart},
+				{ID: "g", Type: wafNodeGeoMatch, Config: wafNodeConfig{Countries: []string{"HK", "CN"}, Provinces: []string{"Guangdong", "CN-FJ"}}},
+				{ID: "blk", Type: wafNodeBlock, Config: wafNodeConfig{StatusCode: 403, Message: "geo-prov-blocked"}},
+				{ID: "ok", Type: wafNodePass},
+			},
+			Edges: []wafGraphEdge{
+				{ID: "e1", Source: "s", SourcePort: "next", Target: "g"},
+				{ID: "e2", Source: "g", SourcePort: "true", Target: "blk"},
+				{ID: "e3", Source: "g", SourcePort: "false", Target: "ok"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("compile province rule failed: %v", err)
+	}
+	provs := rec.Graph.Nodes[1].Config.Provinces
+	if len(provs) != 2 || provs[0] != "广东" || provs[1] != "福建" {
+		t.Fatalf("expected sorted canonical provinces [广东 福建], got %#v", provs)
+	}
+
+	// CN + 广东 / Guangdong / 广东省 -> match -> block
+	for _, reg := range []string{"广东", "广东省", "Guangdong", "CN-GD"} {
+		if d := compiled.Evaluate(wafEvalContext{CountryCode: "CN", Region: reg}, false); !d.Blocked {
+			t.Fatalf("expected CN region %q to match and block", reg)
+		}
+	}
+	// CN + 湖南 -> does not match -> pass (even though CN is in Countries, Provinces narrows CN)
+	if d := compiled.Evaluate(wafEvalContext{CountryCode: "CN", Region: "湖南"}, false); d.Blocked {
+		t.Fatalf("expected CN 湖南 not to match 广东/福建 rule")
+	}
+	// CN with unknown/empty region -> does not match when match_unknown_geo=false
+	if d := compiled.Evaluate(wafEvalContext{CountryCode: "CN", Region: ""}, false); d.Blocked {
+		t.Fatalf("expected empty CN region not to block when match_unknown_geo=false")
+	}
+	// Non-CN country (HK) matches directly without province
+	if d := compiled.Evaluate(wafEvalContext{CountryCode: "HK"}, false); !d.Blocked {
+		t.Fatalf("expected HK to match and block")
+	}
+	// EvaluateGeoOnly respects region
+	if d := compiled.EvaluateGeoOnly("CN", "广东", "198.51.100.1", time.Now()); !d.Blocked {
+		t.Fatalf("expected EvaluateGeoOnly(CN, 广东) to block")
+	}
+	if d := compiled.EvaluateGeoOnly("CN", "上海", "198.51.100.1", time.Now()); d.Blocked {
+		t.Fatalf("expected EvaluateGeoOnly(CN, 上海) not to block")
+	}
+
+	// Invalid province must fail validation
+	if _, _, err := normalizeAndCompileWAFRule(wafRuleRecord{
+		ID: "bad_prov", Name: "Bad Province", Enabled: true,
+		Graph: wafRuleGraph{
+			Nodes: []wafGraphNode{
+				{ID: "s", Type: wafNodeStart},
+				{ID: "g", Type: wafNodeGeoMatch, Config: wafNodeConfig{Provinces: []string{"Atlantis"}}},
+				{ID: "blk", Type: wafNodeBlock},
+				{ID: "ok", Type: wafNodePass},
+			},
+			Edges: []wafGraphEdge{
+				{ID: "e1", Source: "s", SourcePort: "next", Target: "g"},
+				{ID: "e2", Source: "g", SourcePort: "true", Target: "blk"},
+				{ID: "e3", Source: "g", SourcePort: "false", Target: "ok"},
+			},
+		},
+	}); err == nil {
+		t.Fatalf("expected invalid province validation error")
+	}
+
+	// 2. End-to-end Controller + Simulate + IPRegions sync to Edge Agent
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer origin.Close()
+
+	ctrlSrv, adminClient := newTestClusterController(t, RoleController)
+	rtReq := mustAdminJSONRequest(t, http.MethodPut, ctrlSrv.URL+"/_admin/api/runtime-config", map[string]any{
+		"allow_unsigned_targets":          true,
+		"pass_client_ip":                  false,
+		"rewrite_max_bytes":               1 << 20,
+		"dns_cache_ttl_seconds":           60,
+		"dial_timeout_seconds":            5,
+		"response_header_timeout_seconds": 30,
+		"max_concurrent_requests":         64,
+		"max_concurrent_per_ip":           32,
+		"upstream_ip_mode":                "auto",
+	})
+	rtRes, err := adminClient.Do(rtReq)
+	if err != nil || rtRes.StatusCode != http.StatusOK {
+		t.Fatalf("runtime-config setup failed: %v %v", err, rtRes)
+	}
+	rtRes.Body.Close()
+
+	// Seed geo_ip_cache on Controller for two CN IPs in different provinces
+	ctrlGW := ctrlSrv.Config.Handler.(*Gateway)
+	now := time.Now().Unix()
+	_ = ctrlGW.telemetry.saveGeo(context.Background(), "198.51.100.10", geoLocation{Country: "China", CountryCode: "CN", Region: "广东", LookedUp: now})
+	_ = ctrlGW.telemetry.saveGeo(context.Background(), "198.51.100.20", geoLocation{Country: "China", CountryCode: "CN", Region: "江苏", LookedUp: now})
+
+	rulePayload := map[string]any{
+		"name":      "仅封禁广东访客",
+		"enabled":   true,
+		"is_global": true,
+		"graph": map[string]any{
+			"nodes": []any{
+				map[string]any{"id": "s", "type": "start", "x": 40, "y": 100},
+				map[string]any{"id": "g", "type": "geo_match", "x": 220, "y": 100, "config": map[string]any{"provinces": []string{"广东"}}},
+				map[string]any{"id": "b", "type": "block", "x": 420, "y": 60, "config": map[string]any{"status_code": 403, "message": "guangdong blocked"}},
+				map[string]any{"id": "p", "type": "pass", "x": 420, "y": 160},
+			},
+			"edges": []any{
+				map[string]any{"id": "e1", "source": "s", "source_port": "next", "target": "g"},
+				map[string]any{"id": "e2", "source": "g", "source_port": "true", "target": "b"},
+				map[string]any{"id": "e3", "source": "g", "source_port": "false", "target": "p"},
+			},
+		},
+	}
+	// Verify /_admin/api/waf-rules/simulate handles region cleanly
+	simReq := mustAdminJSONRequest(t, http.MethodPost, ctrlSrv.URL+"/_admin/api/waf-rules/simulate", map[string]any{
+		"name": "模拟", "graph": rulePayload["graph"], "country_code": "CN", "region": "广东", "path": "/test",
+	})
+	simResp, err := adminClient.Do(simReq)
+	if err != nil || simResp.StatusCode != http.StatusOK {
+		t.Fatalf("simulate request failed: %v %v", err, simResp)
+	}
+	var simOut wafEvalDecision
+	_ = json.NewDecoder(simResp.Body).Decode(&simOut)
+	simResp.Body.Close()
+	if !simOut.Blocked {
+		t.Fatalf("expected simulator to block CN + 广东, got %+v", simOut)
+	}
+
+	cReq := mustAdminJSONRequest(t, http.MethodPost, ctrlSrv.URL+"/_admin/api/waf-rules", rulePayload)
+	cResp, err := adminClient.Do(cReq)
+	if err != nil || cResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create WAF rule failed: %v %v", err, cResp)
+	}
+	cResp.Body.Close()
+
+	// Create Agent + Domain and sync
+	nReq := mustAdminJSONRequest(t, http.MethodPost, ctrlSrv.URL+"/_admin/api/nodes", map[string]any{
+		"name": "Prov Agent", "group_name": "测试", "region": "HK", "public_url": "https://prov.emby.test",
+	})
+	nResp, _ := adminClient.Do(nReq)
+	var nodeOut struct {
+		Node   edgeNodeView `json:"node"`
+		Deploy struct {
+			EnrollToken string `json:"enroll_token"`
+		} `json:"deploy"`
+	}
+	_ = json.NewDecoder(nResp.Body).Decode(&nodeOut)
+	nResp.Body.Close()
+
+	dReq := mustAdminJSONRequest(t, http.MethodPost, ctrlSrv.URL+"/_admin/api/domains", map[string]any{
+		"domain": "prov.emby.test", "name": "Prov", "enabled": true, "node_ids": []string{nodeOut.Node.ID},
+		"overrides": map[string]any{"trust_proxy_headers": true, "trusted_proxy_cidrs": "127.0.0.1/32"},
+	})
+	dResp, _ := adminClient.Do(dReq)
+	dResp.Body.Close()
+
+	agentCfg := testConfig()
+	agentCfg.Role = RoleAgent
+	agentCfg.AdminEnabled = false
+	agentCfg.AllowPrivateTargets = true
+	agentCfg.AgentControllerURL = ctrlSrv.URL
+	agentCfg.AgentEnrollToken = nodeOut.Deploy.EnrollToken
+	agentCfg.AgentStatePath = filepath.Join(t.TempDir(), "prov-agent.json")
+	agent := New(agentCfg)
+	agent.agent.skipIPDetect.Store(true)
+	t.Cleanup(agent.Close)
+
+	if err := agent.agent.syncConfig(context.Background()); err != nil {
+		t.Fatalf("agent syncConfig failed: %v", err)
+	}
+
+	// Guangdong IP -> blocked even if CF-IPCountry=CN is set
+	gdRec := httptest.NewRecorder()
+	gdReq := httptest.NewRequest(http.MethodGet, "https://prov.emby.test/"+origin.URL+"/Videos/1/stream", nil)
+	gdReq.RemoteAddr = "127.0.0.1:41001"
+	gdReq.Header.Set("CF-Connecting-IP", "198.51.100.10")
+	gdReq.Header.Set("CF-IPCountry", "CN")
+	agent.ServeHTTP(gdRec, gdReq)
+	if gdRec.Code != http.StatusForbidden || !strings.Contains(gdRec.Body.String(), "guangdong blocked") {
+		t.Fatalf("expected Guangdong IP blocked with 403, got %d body=%s", gdRec.Code, gdRec.Body.String())
+	}
+
+	// Jiangsu IP -> allowed
+	jsRec := httptest.NewRecorder()
+	jsReq := httptest.NewRequest(http.MethodGet, "https://prov.emby.test/"+origin.URL+"/Videos/1/stream", nil)
+	jsReq.RemoteAddr = "127.0.0.1:41002"
+	jsReq.Header.Set("CF-Connecting-IP", "198.51.100.20")
+	jsReq.Header.Set("CF-IPCountry", "CN")
+	agent.ServeHTTP(jsRec, jsReq)
+	if jsRec.Code != http.StatusOK || jsRec.Body.String() != "ok" {
+		t.Fatalf("expected Jiangsu IP allowed (200), got %d body=%s", jsRec.Code, jsRec.Body.String())
+	}
+}
+
+func TestNormalizeChinaRegionAuditRegression(t *testing.T) {
+	if got := normalizeChinaRegion("Nei Mongol"); got != "内蒙古" {
+		t.Fatalf("normalizeChinaRegion(%q) = %q, want %q", "Nei Mongol", got, "内蒙古")
+	}
+	if name, ok := normalizeChinaProvinceStrict("not-beijing"); ok || name != "" {
+		t.Fatalf("normalizeChinaProvinceStrict(%q) = (%q, %v), want (\"\", false)", "not-beijing", name, ok)
+	}
+}

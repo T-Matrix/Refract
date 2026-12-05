@@ -2,14 +2,12 @@
 
 [![CI](https://github.com/T-Matrix/Refract/actions/workflows/ci.yml/badge.svg)](https://github.com/T-Matrix/Refract/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/T-Matrix/Refract?label=stable)](https://github.com/T-Matrix/Refract/releases)
-[![Beta Pre-release](https://img.shields.io/github/v/release/T-Matrix/Refract?include_prereleases&label=beta&color=orange)](https://github.com/T-Matrix/Refract/releases/tag/v2.0.0-beta.1)
 [![License](https://img.shields.io/github/license/T-Matrix/Refract)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](go.mod)
 
-Refract 是面向 Emby / Jellyfin 流媒体与通用 HTTP(S) 源站的反向代理与边缘调度网关，单二进制零运行时依赖，提供完整的中文管理控制台。它不仅支持 `proxy.example.com/https://origin.example.com/...` 形态的无预设 URL 折射代理（自动处理 302、HLS、Range、WebSocket 与推流 HMAC 签名），在 **v2.0** 中更演进为支持 **Controller / Edge Agent 分布式集群、AutoTLS 自动证书、智能 DNS 多线调度、可视化流图 WAF、实时观影审计与节点主网卡计费** 的完整反代网关平台。
+Refract 是面向 Emby / Jellyfin 流媒体与通用 HTTP(S) 源站的反向代理与边缘调度网关，单二进制零运行时依赖，提供完整的中文管理控制台。它既支持 `proxy.example.com/https://origin.example.com/...` 形态的无预设 **通用反代**（自动处理 302、HLS、Range、WebSocket 与推流 HMAC 签名），也支持手动指定固定 Emby 后端直连的 **普通反代**，并在 **v2.0.0** 正式版中提供 **Controller / Edge Agent 分布式集群、AutoTLS / HTTP/3、智能 DNS 多线调度、可视化流图 WAF（含中国省份级 GeoIP）、实时观影审计封禁、Emby 图片内存缓存与节点主网卡计费** 的完整反代网关能力。
 
-> [!NOTE]
-> **`v2.0.0-beta.1` 为 Beta 尝鲜预发布版本**：GitHub 右侧 Releases 栏默认展示正式版 Latest（`v1.18.0`），预发布版可在 [Releases 页面](https://github.com/T-Matrix/Refract/releases) 查看或下载。v1.x 用户可直接升级，`gateway.db` 与现有配置会在启动时自动平滑迁移，无需重建数据库。
+v1.x 用户可直接升级到 `v2.0.0`，`gateway.db` 与现有配置会在启动时自动平滑迁移，无需重建数据库。
 
 ![Refract 管理面板](screenshots/refract-openflare-desktop.png)
 
@@ -38,10 +36,11 @@ Refract 支持两种运行模式，共用同一套 Go 二进制与兼容的 SQLi
 
 ## 核心能力
 
-### 通用反代与流媒体引擎
-- 完整 HTTP/HTTPS 代理，保留原始方法、请求体与查询参数顺序，原生透传 Range / If-Range 与 WebSocket。
+### 双模式反代与流媒体引擎
+- **通用反代与普通反代双模式**：既支持通过 `/https://origin.example.com/...` 无预设折射转发，也支持按域名绑定固定 Emby 后端的普通反代直连（支持单域强制 HTTP/1.1 与跳过自签名后端证书校验）。
+- 完整 HTTP/HTTPS 与边缘 HTTP/3 代理，保留原始方法、请求体与查询参数顺序，原生透传 Range / If-Range 与 WebSocket，并提供内置 Emby 封面/图片 LRU 内存缓存。
 - 自动改写 `Location`、`Content-Location`、`Refresh`、Emby JSON 与 HLS `.m3u8` 播放列表地址。
-- 自动发现的外部 CDN 推流地址由服务端 HMAC 短期签名并强制执行 DNS/SSRF 安全校验。
+- 自动发现的外部 CDN 推流地址由服务端域级作用域 HMAC 短期签名并强制执行 DNS/SSRF 安全校验。
 
 ### 分布式集群与多反代域名 (`v2.0`)
 - 一条发现/接入命令即可将边缘 VPS 接入主控，主控在线下发 `amd64`/`arm64` 二进制实现集群一键批量升级。
@@ -54,14 +53,14 @@ Refract 支持两种运行模式，共用同一套 Go 二进制与兼容的 SQLi
 - **AxisNow 智能分线路 DNS**：支持中国电信 / 联通 / 移动分线路优化解析、健康检查自动摘除与灰云 CNAME 无感联动。
 
 ### 可视化流图 WAF 与访问策略 (`v2.0`)
-- 拖拽式 DAG 节点编排防火墙规则，支持 **国家/地区 GeoIP、播放器客户端识别、IP/CIDR、URL 路径/查询正则、自定义时段、动作放行/拦截状态码**，并与全局及域名维度绑定。
+- 拖拽式 DAG 节点编排防火墙规则，支持 **国家及中国省份级 GeoIP、播放器客户端识别、IP/CIDR、URL 路径/查询正则、自定义时段、动作放行/拦截状态码**，并与全局及域名维度绑定。
 - 统一播放器黑白名单与设备黑白名单，支持从历史流量中自动识别播放器名称并一键添加规则。
 - 支持全局及单域名黑/白名单、每日开放时段（北京时间 `Asia/Shanghai`）与白名单累计下行额度控制。
 
-### 实时观影监控与 Emby 探针 (`v2.0`)
-- **正在观看 / 播放历史**：实时识别媒体标题、剧集季集号、多版本片源自动合并、直连播放/直接串流方式、画质规格、播放器、IP 属地与实时下行速率。
-- 支持对单条活跃观影流 **一键断开并封禁重连**，立即取消底层连接并阻断同设备回连。
-- 内置 **Emby 源站探针**：周期探测源站可用率（24h/7d/30d）、延迟趋势，支持公开探针页展示与隐私主机名脱敏。
+### 实时观影监控、封禁与 Emby 探针 (`v2.0`)
+- **正在观看 / 播放历史**：实时识别媒体标题、剧集季集号、多版本片源自动合并、直连播放/直接串流方式、画质规格、播放器、IP 属地与实时下行速率，支持按日/周/月/全量查看用户观看统计与搜索筛选。
+- 支持对单条活跃观影流 **一键断开**，以及按 **“用户名 + 后端域名”** 维度实施长期观看封禁（自动关联并阻断同账号设备/Token 回连）。
+- 内置 **Emby 源站探针**：周期探测源站可用率（24h/7d/30d）、延迟趋势，支持公开探针页展示、实测节点延迟与隐私主机名脱敏。
 
 ### 节点主网卡月度流量计费 (`v2.0`)
 - 自动解析 Linux `/proc/net/route`、`ipv6_route` 与 sysfs（`lower_*` 穿透 VLAN/桥接）识别物理主网卡，智能排除 `lo`、Docker 网桥、`veth`、WireGuard/TUN 等虚拟接口流量。
@@ -135,13 +134,7 @@ curl -fsSL https://raw.githubusercontent.com/T-Matrix/Refract/main/scripts/insta
 curl -fsSL https://raw.githubusercontent.com/T-Matrix/Refract/main/scripts/install.sh | sudo sh -s -- --install-dir /你的安装目录
 ```
 
-- **原生 systemd 部署（`/opt/vps-url-gateway`）**：
-  - 升级到最新正式版（`Latest`）：直接执行 `sudo sh` 即可自动校验 SHA-256、替换并健康检查，失败自动回滚。
-  - **尝鲜升级到 `v2.0.0-beta.1`**：通过 `--version` 指定预发布标签：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/T-Matrix/Refract/main/scripts/install.sh | sudo sh -s -- --version v2.0.0-beta.1
-```
+- **原生 systemd 部署（`/opt/vps-url-gateway`）**：直接执行上述安装命令即可自动拉取最新正式版（`Latest`，即 `v2.0.0`），自动校验 `SHA256SUMS.txt`、替换二进制并执行健康检查，失败自动回滚。如需指定特定版本标签，可通过 `--version v2.0.0` 参数传入。
 
 早期原生部署若缺少维护 Socket，可单独补装通道而不修改任何业务配置：
 
@@ -173,13 +166,13 @@ curl https://你的域名/_gateway/health
 | 模块 | 主要能力 |
 | --- | --- |
 | 运行概览 | 实时吞吐、周期流量趋势、可缩放世界/中国省份请求地图、客户端峰值、Emby 与节点状态 |
-| 正在观看 / 历史 | 实时并发会话、多版本片源合并、画质与播放方式识别、一键踢线阻断与观影记录检索 |
+| 正在观看 / 历史 | 实时并发会话、多版本片源合并、画质与播放方式识别、一键踢线与“用户名 + 后端域名”封禁、账号统计 |
 | 集群节点 (`v2.0`) | 主控/Edge 节点管理、一键接入命令、在线升级二进制、Linux 主网卡月流量配额与排空控制 |
-| 反代域名 (`v2.0`) | 多域绑定、节点分配、AutoTLS / DNS-01 证书状态、单域策略与前置 CDN IP 覆写 |
+| 反代域名 (`v2.0`) | 多域绑定、普通反代/通用反代模式切换、AutoTLS / DNS-01 / HTTP/3、单域策略与前置 CDN IP 覆写 |
 | 智能 DNS (`v2.0`) | Cloudflare 多节点解析 / 故障切换组、AxisNow 三网智能解析方案与灰云 CNAME 联动 |
-| 防火墙 WAF (`v2.0`) | 可视化 DAG 流程规则编排（GeoIP / 播放器 / IP / 路径 / 开放时段）、触发 trace 与统计 |
+| 防火墙 WAF (`v2.0`) | 可视化 DAG 流程规则编排（国家与中国省份 GeoIP / 播放器 / IP / 路径 / 开放时段）、触发 trace 与统计 |
 | 访问规则 / 统计 | 域名黑白名单、白名单流量额度、播放器与设备策略、24h~90d 统计报表与 CSV 导出 |
-| Emby 探针 / 通知 | 源站心跳可用率与延迟统计、Telegram 告警与日报、Turnstile 人机验证、审计日志与备份恢复 |
+| Emby 探针 / 缓存 / 通知 | 源站可用率与延迟探测、Emby 图片 LRU 缓存、Telegram 告警与日报、Turnstile 验证、审计与备份恢复 |
 
 ## 主要配置变量
 
@@ -195,7 +188,7 @@ curl https://你的域名/_gateway/health
 | `TRUST_PROXY_HEADERS` | `false` | 是否允许采信转发头（**仅对匹配 `TRUSTED_PROXY_CIDRS` 的上游生效**） |
 | `TRUSTED_PROXY_CIDRS` | 空 | 可信前置代理/CDN CIDR 列表，如 Cloudflare/OpenFlare 节点段 |
 | `PASS_CLIENT_IP` | `false` | 是否向上游转发解析后的客户端真实 IP |
-| `UPSTREAM_IP_MODE` | `auto` | 连接上游时的 IP 解析策略：`auto`、`ipv4`、`ipv6` |
+| `UPSTREAM_IP_MODE` | `auto` | 连接上游时的 IP 解析策略：`auto`、`ipv4_first`、`ipv4_only`、`ipv6_first`、`ipv6_only` |
 | `ADMIN_ENABLED` | `false` | 是否启用中文管理控制台（`controller` 默认开启，`agent` 强制关闭） |
 | `ADMIN_SESSION_SECRET` | 必填 | 至少 32 字符的管理会话与敏感凭据加密主密钥 |
 | `GEOIP_LOOKUP_URL` | `ipwho.is` | 须为包含 `{ip}` 占位符的 HTTPS GeoIP 查询接口 |

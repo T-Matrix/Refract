@@ -23,13 +23,15 @@ import (
 )
 
 const (
-	axisnowDNSSettingKey     = "axisnow_dns_settings_json"
-	axisnowDefaultAPIBase    = "https://api.axisnow.io/client/v1"
-	domainDNSAxisNowSmart    = "axisnow_smart"
-	axisnowManagedDescPrefix = "Managed by Refract"
-	axisnowMetadataCacheTTL  = 6 * time.Hour
-	axisnowMetadataFailTTL   = 60 * time.Second
-	dnsReconcileInterval     = 10 * time.Minute
+	axisnowDNSSettingKey          = "axisnow_dns_settings_json"
+	axisnowDefaultAPIBase         = "https://api.axisnow.io/client/v1"
+	domainDNSAxisNowSmart         = "axisnow_smart"
+	axisnowManagedDescPrefix      = "Managed by Refract"
+	axisnowMetadataCacheTTL       = 6 * time.Hour
+	axisnowMetadataFailTTL        = 60 * time.Second
+	dnsReconcileInterval          = 10 * time.Minute
+	axisnowDefaultAccountID       = "an_default"
+	axisnowDefaultMaxRoutingCount = 5
 )
 
 type axisnowProviderZone struct {
@@ -48,6 +50,33 @@ type axisnowProviderInfo struct {
 	Zones          []axisnowProviderZone `json:"zones,omitempty"`
 }
 
+type axisnowAccount struct {
+	ID                    string                `json:"id"`
+	Name                  string                `json:"name"`
+	Enabled               bool                  `json:"enabled"`
+	TokenSet              bool                  `json:"token_set"`
+	APIBase               string                `json:"api_base,omitempty"`
+	TokenName             string                `json:"token_name,omitempty"`
+	TenantUUID            string                `json:"tenant_uuid,omitempty"`
+	DefaultProviderUUID   string                `json:"default_provider_uuid,omitempty"`
+	DefaultProviderSource string                `json:"default_provider_source,omitempty"`
+	DefaultProviderType   string                `json:"default_provider_type,omitempty"`
+	DefaultZoneUUID       string                `json:"default_zone_uuid,omitempty"`
+	DefaultZoneName       string                `json:"default_zone_name,omitempty"`
+	DefaultZonePlan       string                `json:"default_zone_plan,omitempty"`
+	CachedProviders       []axisnowProviderInfo `json:"cached_providers,omitempty"`
+	MaxRoutingDomains     int                   `json:"max_routing_domains"`
+	RemoteRoutingCount    int                   `json:"remote_routing_count"`
+	LocalRoutingCount     int                   `json:"local_routing_count"`
+	LastSyncAt            int64                 `json:"last_sync_at"`
+	LastError             string                `json:"last_error,omitempty"`
+}
+
+type axisnowAccountStored struct {
+	axisnowAccount
+	EncryptedToken string `json:"encrypted_token,omitempty"`
+}
+
 type axisnowDNSSettings struct {
 	Enabled               bool                  `json:"enabled"`
 	TokenSet              bool                  `json:"token_set"`
@@ -61,13 +90,15 @@ type axisnowDNSSettings struct {
 	TokenName             string                `json:"token_name,omitempty"`
 	TenantUUID            string                `json:"tenant_uuid,omitempty"`
 	CachedProviders       []axisnowProviderInfo `json:"cached_providers,omitempty"`
+	Accounts              []axisnowAccount      `json:"accounts,omitempty"`
 	LastSyncAt            int64                 `json:"last_sync_at"`
 	LastError             string                `json:"last_error,omitempty"`
 }
 
 type axisnowDNSStored struct {
 	axisnowDNSSettings
-	EncryptedToken string `json:"encrypted_token,omitempty"`
+	EncryptedToken string                 `json:"encrypted_token,omitempty"`
+	Accounts       []axisnowAccountStored `json:"accounts,omitempty"`
 }
 
 type smartDNSLineRule struct {
@@ -89,6 +120,8 @@ type smartDNSLineRule struct {
 type edgeDomainSmartDNS struct {
 	ProfileID         string             `json:"profile_id,omitempty"`
 	ProfileName       string             `json:"profile_name,omitempty"`
+	AccountID         string             `json:"account_id,omitempty"`
+	AccountName       string             `json:"account_name,omitempty"`
 	ProviderUUID      string             `json:"provider_uuid,omitempty"`
 	ProviderSource    string             `json:"provider_source,omitempty"` // "platform" | "self-hosted"
 	ProviderType      string             `json:"provider_type,omitempty"`
@@ -109,6 +142,8 @@ type smartDNSProfileRecord struct {
 	ID             string             `json:"id"`
 	Name           string             `json:"name"`
 	Description    string             `json:"description"`
+	AccountID      string             `json:"account_id,omitempty"`
+	AccountName    string             `json:"account_name,omitempty"`
 	ProviderUUID   string             `json:"provider_uuid,omitempty"`
 	ProviderSource string             `json:"provider_source"`
 	ProviderType   string             `json:"provider_type,omitempty"`
@@ -126,6 +161,8 @@ type smartDNSBoundDomainBrief struct {
 	Domain            string `json:"domain"`
 	Name              string `json:"name"`
 	Enabled           bool   `json:"enabled"`
+	AccountID         string `json:"account_id,omitempty"`
+	AccountName       string `json:"account_name,omitempty"`
 	RoutingDomainHost string `json:"routing_domain_host,omitempty"`
 	AutoCFCNAME       bool   `json:"auto_cf_cname,omitempty"`
 	CFCNAMESynced     bool   `json:"cf_cname_synced,omitempty"`
@@ -146,8 +183,10 @@ type smartDNSProfilesListResponse struct {
 	AxisNowProviderType string                `json:"axisnow_provider_type,omitempty"`
 	AxisNowDefaultZone  string                `json:"axisnow_default_zone,omitempty"`
 	AxisNowProviders    []axisnowProviderInfo `json:"axisnow_providers,omitempty"`
+	AxisNowAccounts     []axisnowAccount      `json:"axisnow_accounts,omitempty"`
 	CFEnabled           bool                  `json:"cf_enabled"`
 	CFRootDomain        string                `json:"cf_root_domain"`
+	CFZones             []cfZone              `json:"cf_zones,omitempty"`
 	Profiles            []smartDNSProfileView `json:"profiles"`
 }
 
@@ -176,10 +215,11 @@ type axisnowMetadataResponse struct {
 }
 
 type axisnowTestResult struct {
-	OK         bool                  `json:"ok"`
-	TokenName  string                `json:"token_name"`
-	TenantUUID string                `json:"tenant_uuid"`
-	Providers  []axisnowProviderInfo `json:"providers"`
+	OK                 bool                  `json:"ok"`
+	TokenName          string                `json:"token_name"`
+	TenantUUID         string                `json:"tenant_uuid"`
+	Providers          []axisnowProviderInfo `json:"providers"`
+	RemoteRoutingCount int                   `json:"remote_routing_count"`
 }
 
 type axisnowAPIError struct {
@@ -309,6 +349,62 @@ type axisnowDNSManager struct {
 	// cnameReadyProbe checks whether an AxisNow routing domain resolves to valid public IP(s)
 	// before switching Cloudflare DNS to CNAME (overridable in unit tests).
 	cnameReadyProbe func(ctx context.Context, host string) (ready bool, resolvedIPs []string, detail string)
+}
+
+var transientCloudflareErrorPatterns = []string{
+	"context deadline exceeded",
+	"client.timeout",
+	"i/o timeout",
+	"request timeout",
+	"gateway timeout",
+	"tls handshake timeout",
+	"connection reset by peer",
+	"unexpected eof",
+	" eof",
+	"http 429",
+	"http 500",
+	"http 502",
+	"http 503",
+	"http 504",
+	"http 520",
+	"http 522",
+	"http 524",
+	"code 429",
+	"code 500",
+	"code 502",
+	"code 503",
+	"code 504",
+	"code 520",
+	"code 522",
+	"code 524",
+	"status=429",
+	"status=500",
+	"status=502",
+	"status=503",
+	"status=504",
+	"status=520",
+	"status=522",
+	"status=524",
+}
+
+func isTransientCloudflareError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, pat := range transientCloudflareErrorPatterns {
+		if strings.Contains(msg, pat) {
+			return true
+		}
+	}
+	return false
 }
 
 func newAxisNowDNSManager(store *telemetryStore, gateway *Gateway, secret []byte) (*axisnowDNSManager, error) {
@@ -468,6 +564,256 @@ func normalizeSmartDNSElectionStrategy(raw string) string {
 	return "priority_order"
 }
 
+func normalizeAxisNowMaxQuota(v int) int {
+	if v <= 0 {
+		return axisnowDefaultMaxRoutingCount
+	}
+	if v > 500 {
+		return 500
+	}
+	return v
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func (s axisnowDNSStored) PrimaryAccountID() string {
+	for _, acc := range s.Accounts {
+		if acc.Enabled && acc.EncryptedToken != "" {
+			return acc.ID
+		}
+	}
+	for _, acc := range s.Accounts {
+		if acc.EncryptedToken != "" {
+			return acc.ID
+		}
+	}
+	if len(s.Accounts) > 0 {
+		return s.Accounts[0].ID
+	}
+	return ""
+}
+
+func (s axisnowDNSStored) HasActiveAccount() bool {
+	if !s.Enabled {
+		return false
+	}
+	for _, acc := range s.Accounts {
+		if acc.Enabled && acc.EncryptedToken != "" {
+			return true
+		}
+	}
+	return s.EncryptedToken != ""
+}
+
+func normalizeAxisNowStored(s *axisnowDNSStored) {
+	if s == nil {
+		return
+	}
+	s.APIBase = normalizeAxisNowAPIBase(s.APIBase)
+	if s.DefaultProviderSource != "" {
+		s.DefaultProviderSource = normalizeAxisNowProviderSource(s.DefaultProviderSource)
+	}
+	if s.CachedProviders == nil {
+		s.CachedProviders = []axisnowProviderInfo{}
+	}
+
+	// Auto-migrate legacy single-token configuration into Accounts[0]
+	if len(s.Accounts) == 0 && strings.TrimSpace(s.EncryptedToken) != "" {
+		name := firstNonEmptyStr(strings.TrimSpace(s.TokenName), "默认账户")
+		provCopy := make([]axisnowProviderInfo, len(s.CachedProviders))
+		copy(provCopy, s.CachedProviders)
+		s.Accounts = []axisnowAccountStored{{
+			axisnowAccount: axisnowAccount{
+				ID:                    axisnowDefaultAccountID,
+				Name:                  truncateRunes(name, 48),
+				Enabled:               true,
+				TokenSet:              true,
+				APIBase:               s.APIBase,
+				TokenName:             strings.TrimSpace(s.TokenName),
+				TenantUUID:            strings.TrimSpace(s.TenantUUID),
+				DefaultProviderUUID:   strings.TrimSpace(s.DefaultProviderUUID),
+				DefaultProviderSource: normalizeAxisNowProviderSource(s.DefaultProviderSource),
+				DefaultProviderType:   strings.TrimSpace(s.DefaultProviderType),
+				DefaultZoneUUID:       strings.TrimSpace(s.DefaultZoneUUID),
+				DefaultZoneName:       normalizeDomainHostname(s.DefaultZoneName),
+				DefaultZonePlan:       strings.TrimSpace(s.DefaultZonePlan),
+				CachedProviders:       provCopy,
+				MaxRoutingDomains:     axisnowDefaultMaxRoutingCount,
+				LastSyncAt:            s.LastSyncAt,
+				LastError:             s.LastError,
+			},
+			EncryptedToken: s.EncryptedToken,
+		}}
+	}
+
+	seenIDs := make(map[string]struct{}, len(s.Accounts))
+	cleaned := make([]axisnowAccountStored, 0, len(s.Accounts))
+	for i, acc := range s.Accounts {
+		id := strings.TrimSpace(acc.ID)
+		if id == "" {
+			id = fmt.Sprintf("an_%d", i+1)
+		}
+		if _, dup := seenIDs[id]; dup {
+			if rnd, err := generateRandomHex(4); err == nil {
+				id = "an_" + rnd
+			} else {
+				id = fmt.Sprintf("an_%d_%d", i+1, len(cleaned)+1)
+			}
+		}
+		seenIDs[id] = struct{}{}
+		acc.ID = id
+		acc.Name = truncateRunes(firstNonEmptyStr(acc.Name, acc.TokenName, fmt.Sprintf("账户 %d", len(cleaned)+1)), 48)
+		acc.APIBase = normalizeAxisNowAPIBase(acc.APIBase)
+		acc.TokenName = strings.TrimSpace(acc.TokenName)
+		acc.TenantUUID = strings.TrimSpace(acc.TenantUUID)
+		acc.DefaultProviderUUID = strings.TrimSpace(acc.DefaultProviderUUID)
+		if acc.DefaultProviderSource != "" {
+			acc.DefaultProviderSource = normalizeAxisNowProviderSource(acc.DefaultProviderSource)
+		} else {
+			acc.DefaultProviderSource = "platform"
+		}
+		acc.DefaultProviderType = strings.TrimSpace(acc.DefaultProviderType)
+		acc.DefaultZoneUUID = strings.TrimSpace(acc.DefaultZoneUUID)
+		acc.DefaultZoneName = normalizeDomainHostname(acc.DefaultZoneName)
+		acc.DefaultZonePlan = strings.TrimSpace(acc.DefaultZonePlan)
+		if acc.CachedProviders == nil {
+			acc.CachedProviders = []axisnowProviderInfo{}
+		}
+		acc.MaxRoutingDomains = normalizeAxisNowMaxQuota(acc.MaxRoutingDomains)
+		if acc.RemoteRoutingCount < 0 {
+			acc.RemoteRoutingCount = 0
+		}
+		acc.TokenSet = strings.TrimSpace(acc.EncryptedToken) != ""
+		cleaned = append(cleaned, acc)
+	}
+	s.Accounts = cleaned
+
+	// Mirror primary active account fields to legacy top-level fields for backward compatibility
+	if primID := s.PrimaryAccountID(); primID != "" {
+		for _, acc := range s.Accounts {
+			if acc.ID != primID {
+				continue
+			}
+			s.EncryptedToken = acc.EncryptedToken
+			s.TokenSet = acc.TokenSet
+			s.APIBase = acc.APIBase
+			s.TokenName = acc.TokenName
+			s.TenantUUID = acc.TenantUUID
+			if len(acc.CachedProviders) > 0 {
+				s.CachedProviders = append([]axisnowProviderInfo(nil), acc.CachedProviders...)
+			}
+			if s.DefaultProviderUUID == "" || len(s.Accounts) == 1 {
+				s.DefaultProviderUUID = acc.DefaultProviderUUID
+				s.DefaultProviderSource = acc.DefaultProviderSource
+				s.DefaultProviderType = acc.DefaultProviderType
+				s.DefaultZoneUUID = acc.DefaultZoneUUID
+				s.DefaultZoneName = acc.DefaultZoneName
+				s.DefaultZonePlan = acc.DefaultZonePlan
+			}
+			break
+		}
+	} else {
+		s.EncryptedToken = ""
+		s.TokenSet = false
+		s.TokenName = ""
+		s.TenantUUID = ""
+		s.DefaultProviderUUID = ""
+		s.DefaultProviderType = ""
+		s.DefaultZoneUUID = ""
+		s.DefaultZoneName = ""
+		s.DefaultZonePlan = ""
+		s.CachedProviders = []axisnowProviderInfo{}
+	}
+}
+
+func computeAccountLocalRoutingCounts(domains []edgeDomainRecord, primaryAccID string) map[string]int {
+	seenByAcc := make(map[string]map[string]struct{})
+	for _, d := range domains {
+		if d.DNSMode != domainDNSAxisNowSmart || d.SmartDNS == nil || strings.TrimSpace(d.SmartDNS.RoutingDomainUUID) == "" {
+			continue
+		}
+		accID := strings.TrimSpace(d.SmartDNS.AccountID)
+		if accID == "" {
+			accID = primaryAccID
+		}
+		if accID == "" {
+			continue
+		}
+		set := seenByAcc[accID]
+		if set == nil {
+			set = make(map[string]struct{})
+			seenByAcc[accID] = set
+		}
+		set[d.SmartDNS.RoutingDomainUUID] = struct{}{}
+	}
+	counts := make(map[string]int, len(seenByAcc))
+	for accID, set := range seenByAcc {
+		counts[accID] = len(set)
+	}
+	return counts
+}
+
+func aggregatedAxisNowProviders(stored axisnowDNSStored) []axisnowProviderInfo {
+	out := make([]axisnowProviderInfo, 0)
+	seen := make(map[string]struct{})
+	for _, acc := range stored.Accounts {
+		if !acc.Enabled || len(acc.CachedProviders) == 0 {
+			continue
+		}
+		for _, p := range acc.CachedProviders {
+			if p.UUID == "" {
+				continue
+			}
+			if _, ok := seen[p.UUID]; ok {
+				continue
+			}
+			seen[p.UUID] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		for _, acc := range stored.Accounts {
+			for _, p := range acc.CachedProviders {
+				if p.UUID == "" {
+					continue
+				}
+				if _, ok := seen[p.UUID]; ok {
+					continue
+				}
+				seen[p.UUID] = struct{}{}
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+func (s *telemetryStore) BuildSanitizedAxisNowSettings(ctx context.Context, stored axisnowDNSStored) axisnowDNSSettings {
+	normalizeAxisNowStored(&stored)
+	out := stored.axisnowDNSSettings
+	domains, _ := s.ListEdgeDomains(ctx)
+	localCounts := computeAccountLocalRoutingCounts(domains, stored.PrimaryAccountID())
+	pubAccounts := make([]axisnowAccount, 0, len(stored.Accounts))
+	for _, acc := range stored.Accounts {
+		pub := acc.axisnowAccount
+		pub.TokenSet = acc.EncryptedToken != ""
+		pub.LocalRoutingCount = localCounts[acc.ID]
+		pubAccounts = append(pubAccounts, pub)
+	}
+	out.Accounts = pubAccounts
+	if len(out.CachedProviders) == 0 {
+		out.CachedProviders = aggregatedAxisNowProviders(stored)
+	}
+	return out
+}
+
 func (s *telemetryStore) LoadAxisNowDNS(ctx context.Context) axisnowDNSStored {
 	if s == nil {
 		return defaultAxisNowDNSStored()
@@ -481,26 +827,14 @@ func (s *telemetryStore) LoadAxisNowDNS(ctx context.Context) axisnowDNSStored {
 	if err := json.Unmarshal([]byte(raw), &loaded); err != nil {
 		return defaultAxisNowDNSStored()
 	}
-	loaded.APIBase = normalizeAxisNowAPIBase(loaded.APIBase)
-	if loaded.DefaultProviderSource != "" {
-		loaded.DefaultProviderSource = normalizeAxisNowProviderSource(loaded.DefaultProviderSource)
-	}
-	if loaded.CachedProviders == nil {
-		loaded.CachedProviders = []axisnowProviderInfo{}
-	}
-	loaded.TokenSet = loaded.EncryptedToken != ""
+	normalizeAxisNowStored(&loaded)
 	return loaded
 }
 
 func (s *telemetryStore) SaveAxisNowDNS(ctx context.Context, stored axisnowDNSStored) error {
-	stored.APIBase = normalizeAxisNowAPIBase(stored.APIBase)
-	if stored.DefaultProviderSource != "" {
-		stored.DefaultProviderSource = normalizeAxisNowProviderSource(stored.DefaultProviderSource)
-	}
-	if stored.CachedProviders == nil {
-		stored.CachedProviders = []axisnowProviderInfo{}
-	}
-	stored.TokenSet = stored.EncryptedToken != ""
+	normalizeAxisNowStored(&stored)
+	// Strip mirrored legacy Accounts slice before marshaling into stored.axisnowDNSSettings vs stored.Accounts
+	stored.axisnowDNSSettings.Accounts = nil
 	data, err := json.Marshal(stored)
 	if err != nil {
 		return err
@@ -525,6 +859,8 @@ func normalizeEdgeDomainSmartDNS(raw *edgeDomainSmartDNS, fallbackNodeIDs []stri
 	out := &edgeDomainSmartDNS{
 		ProfileID:         strings.TrimSpace(raw.ProfileID),
 		ProfileName:       truncateRunes(strings.TrimSpace(raw.ProfileName), 64),
+		AccountID:         strings.TrimSpace(raw.AccountID),
+		AccountName:       truncateRunes(strings.TrimSpace(raw.AccountName), 48),
 		ProviderUUID:      strings.TrimSpace(raw.ProviderUUID),
 		ProviderSource:    normalizeAxisNowProviderSource(raw.ProviderSource),
 		ProviderType:      strings.TrimSpace(raw.ProviderType),
@@ -542,13 +878,20 @@ func normalizeEdgeDomainSmartDNS(raw *edgeDomainSmartDNS, fallbackNodeIDs []stri
 	inheritRuleState := true
 	if existing != nil {
 		sameProfile := existing.ProfileID == "" || out.ProfileID == "" || out.ProfileID == existing.ProfileID
+		sameAccount := existing.AccountID == "" || out.AccountID == "" || out.AccountID == existing.AccountID
 		sameSource := rawSourceEmpty || existing.ProviderSource == "" || out.ProviderSource == existing.ProviderSource
 		sameProviderID := out.ProviderUUID == "" || existing.ProviderUUID == "" || out.ProviderUUID == existing.ProviderUUID
 		sameZone := out.ZoneUUID == "" || existing.ZoneUUID == "" || out.ZoneUUID == existing.ZoneUUID
-		sameProvider := sameProfile && sameSource && sameProviderID && sameZone
+		sameProvider := sameProfile && sameAccount && sameSource && sameProviderID && sameZone
 		if sameProvider {
 			if rawSourceEmpty && existing.ProviderSource != "" {
 				out.ProviderSource = existing.ProviderSource
+			}
+			if out.AccountID == "" {
+				out.AccountID = existing.AccountID
+			}
+			if out.AccountName == "" {
+				out.AccountName = existing.AccountName
 			}
 			if out.ProviderUUID == "" {
 				out.ProviderUUID = existing.ProviderUUID
@@ -739,11 +1082,15 @@ func collectSmartDNSNodeIDs(cfg *edgeDomainSmartDNS) []string {
 	return normalizeDomainNodeIDs(all)
 }
 
-func (m *axisnowDNSManager) effectiveAPIBase(stored axisnowDNSStored) string {
+func (m *axisnowDNSManager) effectiveAPIBaseForRaw(rawBase string) string {
 	if strings.TrimSpace(m.apiBase) != "" && m.apiBase != axisnowDefaultAPIBase {
 		return strings.TrimRight(m.apiBase, "/")
 	}
-	return normalizeAxisNowAPIBase(stored.APIBase)
+	return normalizeAxisNowAPIBase(rawBase)
+}
+
+func (m *axisnowDNSManager) effectiveAPIBase(stored axisnowDNSStored) string {
+	return m.effectiveAPIBaseForRaw(stored.APIBase)
 }
 
 func (m *axisnowDNSManager) apiDo(ctx context.Context, apiBase, token, method, path string, reqBody any, dst any) (int, error) {
@@ -796,20 +1143,49 @@ func (m *axisnowDNSManager) apiDo(ctx context.Context, apiBase, token, method, p
 	return resp.StatusCode, nil
 }
 
+func (m *axisnowDNSManager) accountCredentials(stored axisnowDNSStored, accountID string) (axisnowAccountStored, string, string, error) {
+	targetID := strings.TrimSpace(accountID)
+	if targetID == "" {
+		targetID = stored.PrimaryAccountID()
+	}
+	for _, acc := range stored.Accounts {
+		if acc.ID != targetID {
+			continue
+		}
+		apiBase := m.effectiveAPIBaseForRaw(acc.APIBase)
+		if !acc.Enabled && strings.TrimSpace(accountID) != "" {
+			return acc, "", apiBase, fmt.Errorf("AxisNow 账户「%s」已停用", acc.Name)
+		}
+		if acc.EncryptedToken == "" {
+			return acc, "", apiBase, fmt.Errorf("AxisNow 账户「%s」未配置 Token", acc.Name)
+		}
+		token, err := m.cipher.Decrypt(acc.EncryptedToken)
+		if err != nil || strings.TrimSpace(token) == "" {
+			return acc, "", apiBase, fmt.Errorf("AxisNow 账户「%s」Token 解密失败", acc.Name)
+		}
+		return acc, strings.TrimSpace(token), apiBase, nil
+	}
+	if strings.TrimSpace(accountID) != "" {
+		return axisnowAccountStored{}, "", m.effectiveAPIBase(stored), fmt.Errorf("指定的 AxisNow 账户 (%s) 不存在或已被删除", accountID)
+	}
+	return axisnowAccountStored{}, "", m.effectiveAPIBase(stored), errors.New("AxisNow API Token 未配置")
+}
+
 func (m *axisnowDNSManager) activeCredentials(ctx context.Context) (axisnowDNSStored, string, string, error) {
 	stored := m.store.LoadAxisNowDNS(ctx)
 	apiBase := m.effectiveAPIBase(stored)
 	if !stored.Enabled {
 		return stored, "", apiBase, nil
 	}
-	if stored.EncryptedToken == "" {
-		return stored, "", apiBase, errors.New("AxisNow API Token 未配置")
+	if !stored.HasActiveAccount() {
+		return stored, "", apiBase, errors.New("AxisNow API Token 未配置或账户均已停用")
 	}
-	token, err := m.cipher.Decrypt(stored.EncryptedToken)
-	if err != nil || strings.TrimSpace(token) == "" {
-		return stored, "", apiBase, errors.New("AxisNow API Token 解密失败")
+	acc, token, accBase, err := m.accountCredentials(stored, "")
+	if err != nil {
+		return stored, "", apiBase, err
 	}
-	return stored, strings.TrimSpace(token), apiBase, nil
+	_ = acc
+	return stored, token, accBase, nil
 }
 
 func (m *axisnowDNSManager) verifyToken(ctx context.Context, apiBase, token string) (axisnowTokenVerification, error) {
@@ -902,15 +1278,37 @@ func (m *axisnowDNSManager) listAllProviders(ctx context.Context, apiBase, token
 }
 
 func (m *axisnowDNSManager) TestConnection(ctx context.Context, rawToken, rawAPIBase string) (axisnowTestResult, error) {
+	return m.TestConnectionForAccount(ctx, "", rawToken, rawAPIBase)
+}
+
+func (m *axisnowDNSManager) TestConnectionForAccount(ctx context.Context, accountID, rawToken, rawAPIBase string) (axisnowTestResult, error) {
 	stored := m.store.LoadAxisNowDNS(ctx)
-	apiBase := m.effectiveAPIBase(stored)
+	targetAcc := axisnowAccountStored{}
+	hasSavedAcc := false
+	lookupID := strings.TrimSpace(accountID)
+	if lookupID == "" {
+		lookupID = stored.PrimaryAccountID()
+	}
+	for _, acc := range stored.Accounts {
+		if acc.ID == lookupID {
+			targetAcc = acc
+			hasSavedAcc = true
+			break
+		}
+	}
+
+	baseSource := stored.APIBase
+	if hasSavedAcc {
+		baseSource = targetAcc.APIBase
+	}
+	apiBase := m.effectiveAPIBaseForRaw(baseSource)
 	baseChanged := false
 	if strings.TrimSpace(rawAPIBase) != "" && (m.apiBase == "" || m.apiBase == axisnowDefaultAPIBase) {
 		validated, vErr := validateAxisNowAPIBase(rawAPIBase)
 		if vErr != nil {
 			return axisnowTestResult{}, vErr
 		}
-		if !strings.EqualFold(validated, stored.APIBase) {
+		if !strings.EqualFold(validated, normalizeAxisNowAPIBase(baseSource)) {
 			baseChanged = true
 		}
 		apiBase = validated
@@ -920,10 +1318,14 @@ func (m *axisnowDNSManager) TestConnection(ctx context.Context, rawToken, rawAPI
 		if baseChanged {
 			return axisnowTestResult{}, errors.New("修改 AxisNow API 地址时必须重新填写 API Token")
 		}
-		if stored.EncryptedToken == "" {
+		enc := stored.EncryptedToken
+		if hasSavedAcc {
+			enc = targetAcc.EncryptedToken
+		}
+		if enc == "" {
 			return axisnowTestResult{}, errors.New("请先填写 AxisNow API Token")
 		}
-		decrypted, err := m.cipher.Decrypt(stored.EncryptedToken)
+		decrypted, err := m.cipher.Decrypt(enc)
 		if err != nil || strings.TrimSpace(decrypted) == "" {
 			return axisnowTestResult{}, errors.New("已保存的 AxisNow API Token 解密失败，请重新填写")
 		}
@@ -936,13 +1338,28 @@ func (m *axisnowDNSManager) TestConnection(ctx context.Context, rawToken, rawAPI
 	}
 	providers, pErr := m.listAllProviders(ctx, apiBase, token)
 	if pErr != nil {
-		providers = stored.CachedProviders
+		if hasSavedAcc && len(targetAcc.CachedProviders) > 0 {
+			providers = targetAcc.CachedProviders
+		} else {
+			providers = stored.CachedProviders
+		}
+	}
+	remoteCount := 0
+	if remoteList, rErr := m.listRoutingDomains(ctx, apiBase, token, ""); rErr == nil {
+		for _, rd := range remoteList {
+			if rd.Status != "deleted" && rd.UUID != "" {
+				remoteCount++
+			}
+		}
+	} else if hasSavedAcc {
+		remoteCount = targetAcc.RemoteRoutingCount
 	}
 	return axisnowTestResult{
-		OK:         true,
-		TokenName:  ver.Name,
-		TenantUUID: ver.TenantUUID,
-		Providers:  providers,
+		OK:                 true,
+		TokenName:          ver.Name,
+		TenantUUID:         ver.TenantUUID,
+		Providers:          providers,
+		RemoteRoutingCount: remoteCount,
 	}, nil
 }
 
@@ -971,7 +1388,7 @@ func (m *axisnowDNSManager) GetGeoISPMetadata(ctx context.Context, forceRefresh 
 
 	stored := m.store.LoadAxisNowDNS(ctx)
 	isTestOverride := strings.TrimSpace(m.apiBase) != "" && m.apiBase != axisnowDefaultAPIBase
-	if !isTestOverride && (!stored.Enabled || stored.EncryptedToken == "") {
+	if !isTestOverride && !stored.HasActiveAccount() {
 		return axisnowMetadataResponse{
 			Source:    "fallback",
 			FetchedAt: time.Now().Unix(),
@@ -1005,10 +1422,9 @@ func (m *axisnowDNSManager) GetGeoISPMetadata(ctx context.Context, forceRefresh 
 
 	apiBase := m.effectiveAPIBase(stored)
 	token := ""
-	if stored.Enabled && stored.EncryptedToken != "" {
-		if dec, err := m.cipher.Decrypt(stored.EncryptedToken); err == nil {
-			token = strings.TrimSpace(dec)
-		}
+	if _, accTok, accBase, cErr := m.accountCredentials(stored, ""); cErr == nil && accTok != "" {
+		token = accTok
+		apiBase = accBase
 	}
 
 	var live []axisnowGeoISPProviderGroup
@@ -1161,13 +1577,23 @@ func axisnowRoutingOwnerKey(dom edgeDomainRecord, cfg *edgeDomainSmartDNS) (stri
 	return dom.ID, false
 }
 
-func (m *axisnowDNSManager) findSiblingSharedRoutingDomain(ctx context.Context, dom edgeDomainRecord, cfg *edgeDomainSmartDNS) (string, string, map[string]string) {
+type axisnowSiblingShared struct {
+	RoutingUUID  string
+	RoutingHost  string
+	AccountID    string
+	AccountName  string
+	ProviderUUID string
+	ZoneUUID     string
+	Rules        map[string]string
+}
+
+func (m *axisnowDNSManager) findSiblingSharedRoutingDomain(ctx context.Context, dom edgeDomainRecord, cfg *edgeDomainSmartDNS, primaryAccID string) axisnowSiblingShared {
 	if m == nil || m.store == nil || cfg == nil || cfg.ProviderSource != "platform" || strings.TrimSpace(cfg.ProfileID) == "" {
-		return "", "", nil
+		return axisnowSiblingShared{}
 	}
 	others, err := m.store.ListEdgeDomains(ctx)
 	if err != nil {
-		return "", "", nil
+		return axisnowSiblingShared{}
 	}
 	explicitHost := normalizeDomainHostname(cfg.RoutingDomainHost)
 	for _, o := range others {
@@ -1181,10 +1607,18 @@ func (m *axisnowDNSManager) findSiblingSharedRoutingDomain(ctx context.Context, 
 		if normalizeAxisNowProviderSource(os.ProviderSource) != "platform" {
 			continue
 		}
-		if cfg.ProviderUUID != "" && os.ProviderUUID != "" && cfg.ProviderUUID != os.ProviderUUID {
+		sibAccID := strings.TrimSpace(os.AccountID)
+		if sibAccID == "" {
+			sibAccID = primaryAccID
+		}
+		if cfg.AccountID != "" && sibAccID != "" && cfg.AccountID != sibAccID {
 			continue
 		}
-		if cfg.ZoneUUID != "" && os.ZoneUUID != "" && cfg.ZoneUUID != os.ZoneUUID {
+		providerMatches := (cfg.ProviderUUID == "" || os.ProviderUUID == "" || cfg.ProviderUUID == os.ProviderUUID) &&
+			(cfg.ZoneUUID == "" || os.ZoneUUID == "" || cfg.ZoneUUID == os.ZoneUUID)
+		samePlatformZone := cfg.AccountID == "" && cfg.ProviderType != "" && strings.EqualFold(cfg.ProviderType, os.ProviderType) &&
+			(cfg.ZoneName == "" || os.ZoneName == "" || strings.EqualFold(cfg.ZoneName, os.ZoneName))
+		if !providerMatches && !samePlatformZone {
 			continue
 		}
 		siblingHost := normalizeDomainHostname(os.RoutingDomainHost)
@@ -1197,9 +1631,266 @@ func (m *axisnowDNSManager) findSiblingSharedRoutingDomain(ctx context.Context, 
 				ruleMap[ln.GeoISP] = ln.AxisNowRuleUUID
 			}
 		}
-		return os.RoutingDomainUUID, siblingHost, ruleMap
+		return axisnowSiblingShared{
+			RoutingUUID:  os.RoutingDomainUUID,
+			RoutingHost:  siblingHost,
+			AccountID:    sibAccID,
+			AccountName:  os.AccountName,
+			ProviderUUID: os.ProviderUUID,
+			ZoneUUID:     os.ZoneUUID,
+			Rules:        ruleMap,
+		}
 	}
-	return "", "", nil
+	return axisnowSiblingShared{}
+}
+
+func isAxisNowQuotaError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "429") || strings.Contains(msg, "rate limit") || strings.Contains(msg, "deadline exceeded") {
+		return false
+	}
+	return strings.Contains(msg, "100321") ||
+		strings.Contains(msg, "quota") ||
+		strings.Contains(msg, "maximum routing") ||
+		strings.Contains(msg, "domain limit") ||
+		strings.Contains(msg, "配额") ||
+		strings.Contains(msg, "上限")
+}
+
+func accountSupportsProvider(acc axisnowAccountStored, desired *edgeDomainSmartDNS) (score int, allowed bool) {
+	if desired == nil || (desired.ProviderUUID == "" && desired.ProviderType == "" && desired.ZoneName == "") {
+		return 1, true
+	}
+	source := normalizeAxisNowProviderSource(desired.ProviderSource)
+	if len(acc.CachedProviders) == 0 {
+		// If providers haven't been discovered yet, allow platform fallback only
+		if source == "self-hosted" && desired.ProviderUUID != "" {
+			return 0, false
+		}
+		return 0, true
+	}
+	for _, p := range acc.CachedProviders {
+		if desired.ProviderUUID != "" && p.UUID == desired.ProviderUUID {
+			return 3, true
+		}
+	}
+	for _, p := range acc.CachedProviders {
+		if !strings.EqualFold(normalizeAxisNowProviderSource(p.ProviderSource), source) {
+			continue
+		}
+		if desired.ProviderType != "" && !strings.EqualFold(p.Type, desired.ProviderType) {
+			continue
+		}
+		if desired.ZoneName != "" {
+			for _, z := range p.Zones {
+				if strings.EqualFold(z.Zone, desired.ZoneName) {
+					return 2, true
+				}
+			}
+		}
+		if desired.ProviderType != "" {
+			return 1, true
+		}
+	}
+	if source == "self-hosted" {
+		return 0, false
+	}
+	return 0, true
+}
+
+func (m *axisnowDNSManager) resolveProviderForAccount(ctx context.Context, acc *axisnowAccountStored, apiBase, token string, desired *edgeDomainSmartDNS) (axisnowProviderInfo, *axisnowProviderZone, bool) {
+	if acc == nil {
+		return axisnowProviderInfo{}, nil, false
+	}
+	providers := acc.CachedProviders
+	if len(providers) == 0 && token != "" {
+		if fetched, err := m.listAllProviders(ctx, apiBase, token); err == nil && len(fetched) > 0 {
+			providers = fetched
+			acc.CachedProviders = fetched
+			m.cfgMu.Lock()
+			fresh := m.store.LoadAxisNowDNS(ctx)
+			for i := range fresh.Accounts {
+				if fresh.Accounts[i].ID == acc.ID {
+					fresh.Accounts[i].CachedProviders = fetched
+					break
+				}
+			}
+			_ = m.store.SaveAxisNowDNS(ctx, fresh)
+			m.cfgMu.Unlock()
+		}
+	}
+
+	pickZone := func(p axisnowProviderInfo, wantZoneUUID, wantZoneName string) *axisnowProviderZone {
+		if len(p.Zones) == 0 {
+			return nil
+		}
+		for i := range p.Zones {
+			if wantZoneUUID != "" && p.Zones[i].UUID == wantZoneUUID {
+				z := p.Zones[i]
+				return &z
+			}
+		}
+		for i := range p.Zones {
+			if wantZoneName != "" && strings.EqualFold(p.Zones[i].Zone, wantZoneName) {
+				z := p.Zones[i]
+				return &z
+			}
+		}
+		z := p.Zones[0]
+		return &z
+	}
+
+	wantSource := ""
+	wantUUID := ""
+	wantType := ""
+	wantZoneUUID := ""
+	wantZoneName := ""
+	if desired != nil {
+		wantSource = normalizeAxisNowProviderSource(desired.ProviderSource)
+		wantUUID = strings.TrimSpace(desired.ProviderUUID)
+		wantType = strings.TrimSpace(desired.ProviderType)
+		wantZoneUUID = strings.TrimSpace(desired.ZoneUUID)
+		wantZoneName = normalizeDomainHostname(desired.ZoneName)
+	}
+
+	// 1. Exact ProviderUUID match within this account
+	if wantUUID != "" {
+		for _, p := range providers {
+			if p.UUID == wantUUID {
+				return p, pickZone(p, wantZoneUUID, wantZoneName), true
+			}
+		}
+	}
+	// 2. Same ProviderSource + ProviderType + optional ZoneName (cross-account remapping!)
+	if wantType != "" {
+		for _, p := range providers {
+			if !strings.EqualFold(normalizeAxisNowProviderSource(p.ProviderSource), wantSource) || !strings.EqualFold(p.Type, wantType) {
+				continue
+			}
+			if wantZoneName != "" {
+				for i := range p.Zones {
+					if strings.EqualFold(p.Zones[i].Zone, wantZoneName) {
+						z := p.Zones[i]
+						return p, &z, true
+					}
+				}
+			}
+		}
+		for _, p := range providers {
+			if strings.EqualFold(normalizeAxisNowProviderSource(p.ProviderSource), wantSource) && strings.EqualFold(p.Type, wantType) {
+				return p, pickZone(p, "", wantZoneName), true
+			}
+		}
+	}
+	// If caller explicitly chose a custom self-hosted provider owned by another account, don't silently map to a random provider
+	if wantSource == "self-hosted" && wantUUID != "" {
+		return axisnowProviderInfo{}, nil, false
+	}
+	// 3. Account's configured default provider
+	if acc.DefaultProviderUUID != "" {
+		for _, p := range providers {
+			if p.UUID == acc.DefaultProviderUUID {
+				return p, pickZone(p, acc.DefaultZoneUUID, acc.DefaultZoneName), true
+			}
+		}
+		return axisnowProviderInfo{
+			UUID:           acc.DefaultProviderUUID,
+			Type:           acc.DefaultProviderType,
+			ProviderSource: acc.DefaultProviderSource,
+		}, &axisnowProviderZone{UUID: acc.DefaultZoneUUID, Zone: acc.DefaultZoneName, Plan: acc.DefaultZonePlan}, true
+	}
+	// 4. First platform provider with a zone
+	for _, p := range providers {
+		if normalizeAxisNowProviderSource(p.ProviderSource) == "platform" && len(p.Zones) > 0 {
+			return p, pickZone(p, "", ""), true
+		}
+	}
+	if len(providers) > 0 {
+		return providers[0], pickZone(providers[0], "", ""), true
+	}
+	return axisnowProviderInfo{}, nil, false
+}
+
+func rankAxisNowAccountCandidates(stored axisnowDNSStored, localCounts map[string]int, pinnedAccountID string, desired *edgeDomainSmartDNS) ([]axisnowAccountStored, error) {
+	pinned := strings.TrimSpace(pinnedAccountID)
+	if pinned != "" {
+		for _, acc := range stored.Accounts {
+			if acc.ID != pinned {
+				continue
+			}
+			if !acc.Enabled {
+				return nil, fmt.Errorf("指定的 AxisNow 账户「%s」已停用", acc.Name)
+			}
+			if acc.EncryptedToken == "" {
+				return nil, fmt.Errorf("指定的 AxisNow 账户「%s」未配置 API Token", acc.Name)
+			}
+			return []axisnowAccountStored{acc}, nil
+		}
+		return nil, fmt.Errorf("指定的 AxisNow 账户 (%s) 不存在或已被删除", pinned)
+	}
+
+	type scoredCandidate struct {
+		acc        axisnowAccountStored
+		underQuota bool
+		used       int
+		provScore  int
+		origIdx    int
+	}
+	var pool []scoredCandidate
+	for idx, acc := range stored.Accounts {
+		if !acc.Enabled || acc.EncryptedToken == "" {
+			continue
+		}
+		provScore, allowed := accountSupportsProvider(acc, desired)
+		if !allowed {
+			continue
+		}
+		used := localCounts[acc.ID]
+		if acc.RemoteRoutingCount > used {
+			used = acc.RemoteRoutingCount
+		}
+		limit := normalizeAxisNowMaxQuota(acc.MaxRoutingDomains)
+		pool = append(pool, scoredCandidate{
+			acc:        acc,
+			underQuota: used < limit,
+			used:       used,
+			provScore:  provScore,
+			origIdx:    idx,
+		})
+	}
+	if len(pool) == 0 {
+		if desired != nil && desired.ProviderSource == "self-hosted" && desired.ProviderUUID != "" {
+			return nil, errors.New("未找到拥有该自有 DNS 提供商的已启用 AxisNow 账户")
+		}
+		return nil, errors.New("没有可用的已启用 AxisNow 账户，请先在「服务商接入」添加或启用账户")
+	}
+	sort.SliceStable(pool, func(i, j int) bool {
+		if pool[i].underQuota != pool[j].underQuota {
+			return pool[i].underQuota
+		}
+		if pool[i].provScore != pool[j].provScore {
+			return pool[i].provScore > pool[j].provScore
+		}
+		if pool[i].used != pool[j].used {
+			return pool[i].used < pool[j].used
+		}
+		return pool[i].origIdx < pool[j].origIdx
+	})
+	out := make([]axisnowAccountStored, len(pool))
+	for i, item := range pool {
+		out[i] = item.acc
+	}
+	return out, nil
 }
 
 func buildPlatformRoutingDomainHost(dom edgeDomainRecord, zoneName string) string {
@@ -1491,7 +2182,7 @@ func axisnowRoutingDomainMatchesProvider(item axisnowRemoteRoutingDomain, cfg *e
 	return true
 }
 
-func (m *axisnowDNSManager) ensureRoutingDomain(ctx context.Context, apiBase, token string, dom edgeDomainRecord, cfg *edgeDomainSmartDNS) (result axisnowRemoteRoutingDomain, retErr error) {
+func (m *axisnowDNSManager) ensureRoutingDomain(ctx context.Context, apiBase, token string, dom edgeDomainRecord, cfg *edgeDomainSmartDNS, primaryAccID string) (result axisnowRemoteRoutingDomain, retErr error) {
 	prevUUID := cfg.RoutingDomainUUID
 	prevHost := normalizeDomainHostname(cfg.RoutingDomainHost)
 	ownerKey, isSharedProfile := axisnowRoutingOwnerKey(dom, cfg)
@@ -1516,22 +2207,40 @@ func (m *axisnowDNSManager) ensureRoutingDomain(ctx context.Context, apiBase, to
 	// to preserve free-tier tenant routing domain quota (e.g., 5 domains on AxisNow Managed DNS) and
 	// enable instant CNAME cutover for newly bound domains.
 	if isSharedProfile && cfg.RoutingDomainUUID == "" {
-		if sibUUID, sibHost, sibRules := m.findSiblingSharedRoutingDomain(ctx, dom, cfg); sibUUID != "" {
+		if sib := m.findSiblingSharedRoutingDomain(ctx, dom, cfg, primaryAccID); sib.RoutingUUID != "" {
 			var existing axisnowRemoteRoutingDomain
-			if _, err := m.apiDo(ctx, apiBase, token, http.MethodGet, "/dns_routing_domains/"+url.PathEscape(sibUUID), nil, &existing); err == nil && existing.UUID != "" && existing.Status != "deleted" && axisnowRoutingDomainMatchesProvider(existing, cfg) {
-				cfg.RoutingDomainUUID = existing.UUID
-				syncDomainMetaFromRemote(cfg, existing)
-				if cfg.RoutingDomainHost == "" {
-					cfg.RoutingDomainHost = sibHost
+			if _, err := m.apiDo(ctx, apiBase, token, http.MethodGet, "/dns_routing_domains/"+url.PathEscape(sib.RoutingUUID), nil, &existing); err == nil && existing.UUID != "" && existing.Status != "deleted" {
+				if existing.DNSProviderID != "" {
+					cfg.ProviderUUID = existing.DNSProviderID
+				} else if sib.ProviderUUID != "" {
+					cfg.ProviderUUID = sib.ProviderUUID
 				}
-				for i := range cfg.Lines {
-					if cfg.Lines[i].AxisNowRuleUUID == "" {
-						if rUUID, ok := sibRules[cfg.Lines[i].GeoISP]; ok {
-							cfg.Lines[i].AxisNowRuleUUID = rUUID
+				if existing.DNSZoneID != "" {
+					cfg.ZoneUUID = existing.DNSZoneID
+				} else if sib.ZoneUUID != "" {
+					cfg.ZoneUUID = sib.ZoneUUID
+				}
+				if axisnowRoutingDomainMatchesProvider(existing, cfg) {
+					cfg.RoutingDomainUUID = existing.UUID
+					if sib.AccountID != "" {
+						cfg.AccountID = sib.AccountID
+					}
+					if sib.AccountName != "" {
+						cfg.AccountName = sib.AccountName
+					}
+					syncDomainMetaFromRemote(cfg, existing)
+					if cfg.RoutingDomainHost == "" {
+						cfg.RoutingDomainHost = sib.RoutingHost
+					}
+					for i := range cfg.Lines {
+						if cfg.Lines[i].AxisNowRuleUUID == "" {
+							if rUUID, ok := sib.Rules[cfg.Lines[i].GeoISP]; ok {
+								cfg.Lines[i].AxisNowRuleUUID = rUUID
+							}
 						}
 					}
+					return existing, nil
 				}
-				return existing, nil
 			}
 		}
 	}
@@ -2265,13 +2974,14 @@ func (m *axisnowDNSManager) syncEdgeDomainSmartDNS(ctx context.Context, dom edge
 	origUpdatedAt := dom.UpdatedAt
 	origDomain := dom.Domain
 
-	stored, token, apiBase, err := m.activeCredentials(ctx)
-	if err != nil {
-		_ = m.store.UpdateEdgeDomainDNSState(ctx, dom.ID, dom.DNSActiveNodeID, dom.DNSLastSyncAt, err.Error())
-		return err
+	stored := m.store.LoadAxisNowDNS(ctx)
+	if !stored.Enabled {
+		msg := "AxisNow 智能 DNS 尚未启用"
+		_ = m.store.UpdateEdgeDomainDNSState(ctx, dom.ID, dom.DNSActiveNodeID, dom.DNSLastSyncAt, msg)
+		return errors.New(msg)
 	}
-	if !stored.Enabled || token == "" {
-		msg := "AxisNow 智能 DNS 尚未启用或未配置 Token"
+	if !stored.HasActiveAccount() {
+		msg := "AxisNow 智能 DNS 尚未配置或启用任何账户 API Token"
 		_ = m.store.UpdateEdgeDomainDNSState(ctx, dom.ID, dom.DNSActiveNodeID, dom.DNSLastSyncAt, msg)
 		return errors.New(msg)
 	}
@@ -2280,43 +2990,30 @@ func (m *axisnowDNSManager) syncEdgeDomainSmartDNS(ctx context.Context, dom edge
 	if cfg == nil {
 		cfg = normalizeEdgeDomainSmartDNS(&edgeDomainSmartDNS{}, dom.NodeIDs, nil)
 	}
+	pinnedAccount := strings.TrimSpace(cfg.AccountID)
 	if cfg.ProfileID != "" {
 		if prof, pErr := m.store.GetSmartDNSProfile(ctx, cfg.ProfileID); pErr == nil {
 			cfg = applySmartDNSProfileToDomain(prof, cfg, false)
+			pinnedAccount = strings.TrimSpace(prof.AccountID)
 		}
 	}
-	if cfg.ProviderUUID == "" {
-		cfg.ProviderUUID = stored.DefaultProviderUUID
-		cfg.ProviderSource = normalizeAxisNowProviderSource(stored.DefaultProviderSource)
-		cfg.ProviderType = stored.DefaultProviderType
-		cfg.ZoneUUID = stored.DefaultZoneUUID
-		cfg.ZoneName = stored.DefaultZoneName
-		cfg.ZonePlan = stored.DefaultZonePlan
-	} else if cfg.ProviderType == "" || cfg.ZonePlan == "" {
-		for _, p := range stored.CachedProviders {
-			if p.UUID == cfg.ProviderUUID {
-				if cfg.ProviderType == "" {
-					cfg.ProviderType = p.Type
+
+	allDomsSnapshot, _ := m.store.ListEdgeDomains(ctx)
+	primaryAccID := stored.PrimaryAccountID()
+	localCounts := computeAccountLocalRoutingCounts(allDomsSnapshot, primaryAccID)
+
+	// If a sibling domain under the same shared Smart DNS profile already provisioned a routing domain,
+	// bind directly to that sibling's owning account so shared domains never diverge onto different accounts.
+	if cfg.RoutingDomainUUID == "" && cfg.ProfileID != "" && normalizeAxisNowProviderSource(cfg.ProviderSource) == "platform" {
+		if sib := m.findSiblingSharedRoutingDomain(ctx, dom, cfg, primaryAccID); sib.RoutingUUID != "" && sib.AccountID != "" {
+			if pinnedAccount == "" || pinnedAccount == sib.AccountID {
+				cfg.AccountID = sib.AccountID
+				if sib.AccountName != "" {
+					cfg.AccountName = sib.AccountName
 				}
-				for _, z := range p.Zones {
-					if (cfg.ZoneUUID != "" && z.UUID == cfg.ZoneUUID) || (cfg.ZoneName != "" && strings.EqualFold(z.Zone, cfg.ZoneName)) {
-						if cfg.ZonePlan == "" {
-							cfg.ZonePlan = z.Plan
-						}
-						if cfg.ZoneName == "" {
-							cfg.ZoneName = normalizeDomainHostname(z.Zone)
-						}
-						break
-					}
-				}
-				break
+				pinnedAccount = sib.AccountID
 			}
 		}
-	}
-	if cfg.ProviderUUID == "" {
-		msg := "请先在系统设置或域名配置中选择 AxisNow DNS 提供商 / 托管调度域"
-		_ = m.store.UpdateEdgeDomainDNSState(ctx, dom.ID, "", dom.DNSLastSyncAt, msg)
-		return errors.New(msg)
 	}
 
 	nodes, err := m.store.ListEdgeNodes(ctx)
@@ -2371,15 +3068,137 @@ func (m *axisnowDNSManager) syncEdgeDomainSmartDNS(ctx context.Context, dom edge
 	var firstLineErr error
 	var switchLines []string
 	defaultPrimaryNode := dom.DNSActiveNodeID
+	var token, apiBase, activeAccID string
+
+	if skipAxisNowPush {
+		targetAccID := strings.TrimSpace(cfg.AccountID)
+		if targetAccID == "" {
+			targetAccID = primaryAccID
+		}
+		acc, accTok, accBase, accErr := m.accountCredentials(stored, targetAccID)
+		if accErr != nil {
+			_ = m.store.UpdateEdgeDomainDNSState(ctx, dom.ID, dom.DNSActiveNodeID, dom.DNSLastSyncAt, accErr.Error())
+			return accErr
+		}
+		token, apiBase, activeAccID = accTok, accBase, acc.ID
+	}
 
 	if !skipAxisNowPush {
 		defaultPrimaryNode = ""
-		// 1. Ensure AxisNow routing domain exists
-		remoteDom, err := m.ensureRoutingDomain(ctx, apiBase, token, dom, cfg)
-		if err != nil {
-			_ = m.store.UpdateEdgeDomainDNSState(ctx, dom.ID, "", dom.DNSLastSyncAt, err.Error())
-			m.updateSyncStatus(ctx, 0, err.Error())
-			return err
+		var remoteDom axisnowRemoteRoutingDomain
+		// If already bound to an existing routing domain, keep using its owning account first.
+		existingAccID := strings.TrimSpace(cfg.AccountID)
+		if existingAccID == "" && cfg.RoutingDomainUUID != "" {
+			existingAccID = primaryAccID
+		}
+		if cfg.RoutingDomainUUID != "" && existingAccID != "" {
+			acc, accTok, accBase, accErr := m.accountCredentials(stored, existingAccID)
+			if accErr != nil {
+				_ = m.store.UpdateEdgeDomainDNSState(ctx, dom.ID, "", dom.DNSLastSyncAt, accErr.Error())
+				m.updateAccountStatus(ctx, existingAccID, 0, accErr.Error(), -1)
+				return accErr
+			}
+			cfg.AccountID = acc.ID
+			cfg.AccountName = acc.Name
+			if cfg.ProviderUUID == "" {
+				if prov, zone, ok := m.resolveProviderForAccount(ctx, &acc, accBase, accTok, cfg); ok {
+					cfg.ProviderUUID = prov.UUID
+					cfg.ProviderSource = normalizeAxisNowProviderSource(prov.ProviderSource)
+					cfg.ProviderType = prov.Type
+					if zone != nil {
+						cfg.ZoneUUID = zone.UUID
+						cfg.ZoneName = zone.Zone
+						cfg.ZonePlan = zone.Plan
+					}
+				}
+			}
+			if cfg.ProviderUUID == "" {
+				msg := "请先在系统设置或域名配置中选择 AxisNow DNS 提供商 / 托管调度域"
+				_ = m.store.UpdateEdgeDomainDNSState(ctx, dom.ID, "", dom.DNSLastSyncAt, msg)
+				return errors.New(msg)
+			}
+			rDom, rErr := m.ensureRoutingDomain(ctx, accBase, accTok, dom, cfg, primaryAccID)
+			if rErr == nil {
+				remoteDom = rDom
+				token, apiBase, activeAccID = accTok, accBase, acc.ID
+			} else if isAxisNowQuotaError(rErr) && pinnedAccount == "" && cfg.RoutingDomainUUID == "" {
+				// Remote routing domain was gone and re-creating on owning account hit quota; overflow cleanly below.
+				m.updateAccountStatus(ctx, acc.ID, 0, rErr.Error(), normalizeAxisNowMaxQuota(acc.MaxRoutingDomains))
+			} else {
+				_ = m.store.UpdateEdgeDomainDNSState(ctx, dom.ID, "", dom.DNSLastSyncAt, rErr.Error())
+				m.updateAccountStatus(ctx, acc.ID, 0, rErr.Error(), -1)
+				m.updateSyncStatus(ctx, 0, rErr.Error())
+				return rErr
+			}
+		}
+
+		// New routing domain allocation (or overflow fallback) across candidate accounts
+		if remoteDom.UUID == "" {
+			candidates, cErr := rankAxisNowAccountCandidates(stored, localCounts, pinnedAccount, cfg)
+			if cErr != nil {
+				_ = m.store.UpdateEdgeDomainDNSState(ctx, dom.ID, "", dom.DNSLastSyncAt, cErr.Error())
+				return cErr
+			}
+			var lastProvisionErr error
+			for _, cand := range candidates {
+				candBase := m.effectiveAPIBaseForRaw(cand.APIBase)
+				candTok, decErr := m.cipher.Decrypt(cand.EncryptedToken)
+				if decErr != nil || strings.TrimSpace(candTok) == "" {
+					lastProvisionErr = fmt.Errorf("AxisNow 账户「%s」Token 解密失败", cand.Name)
+					m.updateAccountStatus(ctx, cand.ID, 0, lastProvisionErr.Error(), -1)
+					continue
+				}
+				candTok = strings.TrimSpace(candTok)
+
+				trial := *cfg
+				trial.Lines = make([]smartDNSLineRule, len(cfg.Lines))
+				copy(trial.Lines, cfg.Lines)
+				trial.AccountID = cand.ID
+				trial.AccountName = cand.Name
+				prov, zone, ok := m.resolveProviderForAccount(ctx, &cand, candBase, candTok, cfg)
+				if !ok || prov.UUID == "" {
+					lastProvisionErr = fmt.Errorf("AxisNow 账户「%s」暂无可用的调度域/DNS 提供商，请先测试连通", cand.Name)
+					continue
+				}
+				trial.ProviderUUID = prov.UUID
+				trial.ProviderSource = normalizeAxisNowProviderSource(prov.ProviderSource)
+				trial.ProviderType = prov.Type
+				if zone != nil {
+					trial.ZoneUUID = zone.UUID
+					trial.ZoneName = normalizeDomainHostname(zone.Zone)
+					trial.ZonePlan = zone.Plan
+				}
+
+				rDom, rErr := m.ensureRoutingDomain(ctx, candBase, candTok, dom, &trial, primaryAccID)
+				if rErr != nil {
+					lastProvisionErr = rErr
+					if isAxisNowQuotaError(rErr) {
+						exhausted := normalizeAxisNowMaxQuota(cand.MaxRoutingDomains)
+						m.updateAccountStatus(ctx, cand.ID, 0, rErr.Error(), exhausted)
+						continue
+					}
+					m.updateAccountStatus(ctx, cand.ID, 0, rErr.Error(), -1)
+					if pinnedAccount != "" {
+						break
+					}
+					continue
+				}
+				remoteDom = rDom
+				cfg = &trial
+				token, apiBase, activeAccID = candTok, candBase, cand.ID
+				break
+			}
+			if remoteDom.UUID == "" {
+				if lastProvisionErr == nil {
+					lastProvisionErr = errors.New("所有 AxisNow 账户均无法创建调度域名")
+				}
+				if len(candidates) > 1 && pinnedAccount == "" {
+					lastProvisionErr = fmt.Errorf("已尝试 %d 个 AxisNow 账户均失败（%w）", len(candidates), lastProvisionErr)
+				}
+				_ = m.store.UpdateEdgeDomainDNSState(ctx, dom.ID, "", dom.DNSLastSyncAt, lastProvisionErr.Error())
+				m.updateSyncStatus(ctx, 0, lastProvisionErr.Error())
+				return lastProvisionErr
+			}
 		}
 
 		// 2. Fetch existing AxisNow rules under this routing domain
@@ -2608,6 +3427,10 @@ func (m *axisnowDNSManager) syncEdgeDomainSmartDNS(ctx context.Context, dom edge
 		}
 	}
 
+	// Persist newly allocated/adopted RoutingDomainUUID + line UUIDs BEFORE releasing m.mu/lockDom
+	// so concurrent CleanupOrphanedRoutingDomain can always see the active reference in SQLite.
+	_ = m.store.UpdateEdgeDomainSmartDNSState(ctx, dom.ID, cfg, defaultPrimaryNode, dom.DNSLastSyncAt, dom.DNSLastError)
+
 	// Release axisnow.mu BEFORE DNS readiness probing, cloudflare manager, or Telegram alerts.
 	axisnowPushErr := firstLineErr
 	unlock()
@@ -2655,33 +3478,46 @@ func (m *axisnowDNSManager) syncEdgeDomainSmartDNS(ctx context.Context, dom edge
 					(curDom.SmartDNS.RoutingDomainHost == "" || strings.EqualFold(curDom.SmartDNS.RoutingDomainHost, cfg.RoutingDomainHost))
 				if stillValidForCF {
 					wasSynced := cfg.CFCNAMESynced
-					cfCtx, cfCancel := context.WithTimeout(ctx, 8*time.Second)
-					if cfCtx.Err() != nil {
-						cfCancel()
-						cfCtx, cfCancel = context.WithTimeout(context.Background(), 5*time.Second)
-					}
-					cErr := m.gateway.cloudflare.SyncEdgeDomainCNAME(cfCtx, dom.ID, dom.Domain, cfg.RoutingDomainHost)
-					cfCancel()
-					cfg.CFCNAMECheckedAt = now.Unix()
-					if cErr != nil {
-						cfg.CFCNAMESynced = false
-						cfg.CFCNAMEStatus = "error"
-						cfg.CFCNAMEStatusNote = truncateRunes("Cloudflare CNAME 切换失败: "+cErr.Error(), 200)
-						if firstLineErr == nil {
-							firstLineErr = fmt.Errorf("Cloudflare CNAME 联动失败: %w", cErr)
-						}
-					} else {
+					skipVerify := wasSynced && !force && cfg.CFCNAMECheckedAt > 0 && now.Unix()-cfg.CFCNAMECheckedAt < 3600 && strings.EqualFold(curDom.SmartDNS.RoutingDomainHost, cfg.RoutingDomainHost)
+					if skipVerify {
 						cfg.CFCNAMESynced = true
 						cfg.CFCNAMEStatus = "synced"
-						if !wasSynced {
-							cnameCutoverJustCompleted = true
-							if probeDetail != "" {
-								cfg.CFCNAMEStatusNote = truncateRunes(probeDetail+"，已自动切换 Cloudflare CNAME", 200)
+					} else {
+						cfParent := ctx
+						if dl, ok := ctx.Deadline(); ctx.Err() != nil || (ok && time.Until(dl) < 15*time.Second) {
+							cfParent = context.Background()
+						}
+						cfCtx, cfCancel := context.WithTimeout(cfParent, 20*time.Second)
+						cErr := m.gateway.cloudflare.SyncEdgeDomainCNAME(cfCtx, dom.ID, dom.Domain, cfg.RoutingDomainHost)
+						cfCancel()
+						cfg.CFCNAMECheckedAt = now.Unix()
+						if cErr != nil {
+							if wasSynced && isTransientCloudflareError(cErr) {
+								cfg.CFCNAMESynced = true
+								cfg.CFCNAMEStatus = "synced"
+								cfg.CFCNAMEStatusNote = "Cloudflare CNAME 已生效（最近一次复核超时，稍后自动重试）"
+								log.Printf("axisnow smart dns: transient Cloudflare CNAME verify error for %s (keeping synced): %v", dom.Domain, cErr)
 							} else {
-								cfg.CFCNAMEStatusNote = "AxisNow 解析已就绪，已自动切换 Cloudflare CNAME"
+								cfg.CFCNAMESynced = false
+								cfg.CFCNAMEStatus = "error"
+								cfg.CFCNAMEStatusNote = truncateRunes("Cloudflare CNAME 切换失败: "+cErr.Error(), 200)
+								if firstLineErr == nil {
+									firstLineErr = fmt.Errorf("Cloudflare CNAME 联动失败: %w", cErr)
+								}
 							}
-						} else if cfg.CFCNAMEStatusNote == "" {
-							cfg.CFCNAMEStatusNote = "Cloudflare CNAME 已生效"
+						} else {
+							cfg.CFCNAMESynced = true
+							cfg.CFCNAMEStatus = "synced"
+							if !wasSynced {
+								cnameCutoverJustCompleted = true
+								if probeDetail != "" {
+									cfg.CFCNAMEStatusNote = truncateRunes(probeDetail+"，已自动切换 Cloudflare CNAME", 200)
+								} else {
+									cfg.CFCNAMEStatusNote = "AxisNow 解析已就绪，已自动切换 Cloudflare CNAME"
+								}
+							} else if cfg.CFCNAMEStatusNote == "" {
+								cfg.CFCNAMEStatusNote = "Cloudflare CNAME 已生效"
+							}
 						}
 					}
 				}
@@ -2714,11 +3550,26 @@ func (m *axisnowDNSManager) syncEdgeDomainSmartDNS(ctx context.Context, dom edge
 				if merged.RoutingDomainUUID == "" {
 					merged.RoutingDomainUUID = cfg.RoutingDomainUUID
 				}
+				if merged.AccountID == "" {
+					merged.AccountID = cfg.AccountID
+				}
+				if merged.AccountName == "" {
+					merged.AccountName = cfg.AccountName
+				}
 				if merged.RoutingDomainHost == "" {
 					merged.RoutingDomainHost = cfg.RoutingDomainHost
 				}
+				if merged.ProviderUUID == "" {
+					merged.ProviderUUID = cfg.ProviderUUID
+				}
 				if merged.ProviderType == "" {
 					merged.ProviderType = cfg.ProviderType
+				}
+				if merged.ZoneUUID == "" {
+					merged.ZoneUUID = cfg.ZoneUUID
+				}
+				if merged.ZoneName == "" {
+					merged.ZoneName = cfg.ZoneName
 				}
 				if merged.ZonePlan == "" {
 					merged.ZonePlan = cfg.ZonePlan
@@ -2756,6 +3607,9 @@ func (m *axisnowDNSManager) syncEdgeDomainSmartDNS(ctx context.Context, dom edge
 	}
 	if !skipAxisNowPush || cnameCutoverJustCompleted || firstLineErr != nil {
 		m.updateSyncStatus(dbCtx, now.Unix(), lastErr)
+		if activeAccID != "" {
+			m.updateAccountStatus(dbCtx, activeAccID, now.Unix(), lastErr, -1)
+		}
 	}
 
 	if axisnowPushErr == nil && !skipAxisNowPush && persistedOK {
@@ -2802,6 +3656,33 @@ func (m *axisnowDNSManager) syncEdgeDomainSmartDNS(ctx context.Context, dom edge
 	return firstLineErr
 }
 
+func (m *axisnowDNSManager) updateAccountStatus(ctx context.Context, accountID string, lastSyncAt int64, lastErr string, remoteCount int) {
+	if m == nil || m.store == nil || strings.TrimSpace(accountID) == "" {
+		return
+	}
+	m.cfgMu.Lock()
+	defer m.cfgMu.Unlock()
+	fresh := m.store.LoadAxisNowDNS(ctx)
+	changed := false
+	for i := range fresh.Accounts {
+		if fresh.Accounts[i].ID != accountID {
+			continue
+		}
+		if lastSyncAt > 0 {
+			fresh.Accounts[i].LastSyncAt = lastSyncAt
+		}
+		fresh.Accounts[i].LastError = truncateRunes(lastErr, 200)
+		if remoteCount >= 0 {
+			fresh.Accounts[i].RemoteRoutingCount = remoteCount
+		}
+		changed = true
+		break
+	}
+	if changed {
+		_ = m.store.SaveAxisNowDNS(ctx, fresh)
+	}
+}
+
 func (m *axisnowDNSManager) DeleteEdgeDomainSmartDNS(ctx context.Context, dom edgeDomainRecord) {
 	if m == nil || dom.SmartDNS == nil {
 		return
@@ -2822,14 +3703,29 @@ func (m *axisnowDNSManager) CleanupOrphanedRoutingDomain(ctx context.Context, pr
 		return
 	}
 	routingUUID := prevDom.SmartDNS.RoutingDomainUUID
+	lockKey := prevDom.ID
+	if strings.TrimSpace(prevDom.SmartDNS.ProfileID) != "" && normalizeAxisNowProviderSource(prevDom.SmartDNS.ProviderSource) == "platform" {
+		lockKey = "prof:" + strings.TrimSpace(prevDom.SmartDNS.ProfileID)
+	}
+	unlockDom := m.lockDomain(lockKey)
+	defer unlockDom()
+
 	if m.routingDomainUsedByOtherDomain(ctx, prevDom.ID, routingUUID) {
 		return
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	stored, token, apiBase, err := m.activeCredentials(ctx)
-	if err != nil || !stored.Enabled || token == "" {
+	stored := m.store.LoadAxisNowDNS(ctx)
+	if !stored.Enabled {
+		return
+	}
+	targetAccID := strings.TrimSpace(prevDom.SmartDNS.AccountID)
+	if targetAccID == "" {
+		targetAccID = stored.PrimaryAccountID()
+	}
+	_, token, apiBase, err := m.accountCredentials(stored, targetAccID)
+	if err != nil || token == "" {
 		return
 	}
 	// Re-check refcount under lock so a concurrent bind cannot lose its newly adopted routing domain.
@@ -2853,14 +3749,13 @@ func (m *axisnowDNSManager) CleanupOrphanedRoutingDomain(ctx context.Context, pr
 	if err := m.deleteRoutingDomainCascade(ctx, apiBase, token, routingUUID); err != nil {
 		log.Printf("axisnow cleanup orphaned routing domain warning uuid=%s host=%s error=%v", routingUUID, existing.Domain, err)
 	} else {
-		log.Printf("axisnow reclaimed orphaned routing domain uuid=%s host=%s desc=%q", routingUUID, existing.Domain, existing.Description)
+		log.Printf("axisnow reclaimed orphaned routing domain uuid=%s host=%s account=%s desc=%q", routingUUID, existing.Domain, targetAccID, existing.Description)
 	}
 }
 
-// ReconcileOrphanedRoutingDomains sweeps orphaned Refract-managed AxisNow routing domains that belong
-// strictly to this controller's own Edge Domains or Smart DNS Profiles (e.g., domains switched to manual
-// before orphan cleanup existed, or migrated onto a shared profile routing domain), without ever touching
-// manually created AxisNow domains or domains managed by other Refract controllers.
+// ReconcileOrphanedRoutingDomains sweeps orphaned Refract-managed AxisNow routing domains across ALL
+// enabled AxisNow accounts that belong strictly to this controller's own Edge Domains or Smart DNS Profiles,
+// refreshing RemoteRoutingCount without ever touching manually created domains or other controllers' domains.
 func (m *axisnowDNSManager) ReconcileOrphanedRoutingDomains(ctx context.Context, now time.Time, force bool) int {
 	if m == nil || m.store == nil {
 		return 0
@@ -2874,8 +3769,8 @@ func (m *axisnowDNSManager) ReconcileOrphanedRoutingDomains(ctx context.Context,
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	stored, token, apiBase, err := m.activeCredentials(ctx)
-	if err != nil || !stored.Enabled || token == "" {
+	stored := m.store.LoadAxisNowDNS(ctx)
+	if !stored.Enabled || !stored.HasActiveAccount() {
 		return 0
 	}
 	domains, err := m.store.ListEdgeDomains(ctx)
@@ -2914,43 +3809,74 @@ func (m *axisnowDNSManager) ReconcileOrphanedRoutingDomains(ctx context.Context,
 		localProfiles[p.ID] = true
 	}
 
-	allRemote, err := m.listRoutingDomains(ctx, apiBase, token, "")
-	if err != nil {
-		return 0
-	}
 	m.orphanSweepMu.Lock()
 	m.lastOrphanSweepAt = now
 	m.orphanSweepMu.Unlock()
 
 	deleted := 0
-	for _, item := range allRemote {
-		if item.Status == "deleted" || item.UUID == "" || !strings.HasPrefix(item.Description, axisnowManagedDescPrefix) {
+	remoteCounts := make(map[string]int, len(stored.Accounts))
+	for _, acc := range stored.Accounts {
+		if !acc.Enabled || acc.EncryptedToken == "" {
 			continue
 		}
-		if activeUUIDs[item.UUID] {
+		_, token, apiBase, accErr := m.accountCredentials(stored, acc.ID)
+		if accErr != nil || token == "" {
 			continue
 		}
-		ownedOrphan := false
-		if tag := extractAxisNowManagedOwnerTag(item.Description); tag != "" {
-			if localDomains[tag] && !pendingDomains[tag] {
-				ownedOrphan = true
-			} else if localProfiles[tag] && !pendingProfiles[tag] {
-				ownedOrphan = true
+		allRemote, listErr := m.listRoutingDomains(ctx, apiBase, token, "")
+		if listErr != nil {
+			continue
+		}
+		activeRemoteCount := 0
+		for _, item := range allRemote {
+			if item.Status == "deleted" || item.UUID == "" {
+				continue
 			}
-		} else if legacyHost := extractAxisNowLegacyManagedHost(item.Description); legacyHost != "" {
-			if localHosts[legacyHost] && !pendingDomains[legacyHost] {
-				ownedOrphan = true
+			activeRemoteCount++
+			if !strings.HasPrefix(item.Description, axisnowManagedDescPrefix) || activeUUIDs[item.UUID] {
+				continue
+			}
+			ownedOrphan := false
+			if tag := extractAxisNowManagedOwnerTag(item.Description); tag != "" {
+				if localDomains[tag] && !pendingDomains[tag] {
+					ownedOrphan = true
+				} else if localProfiles[tag] && !pendingProfiles[tag] {
+					ownedOrphan = true
+				}
+			} else if legacyHost := extractAxisNowLegacyManagedHost(item.Description); legacyHost != "" {
+				if localHosts[legacyHost] && !pendingDomains[legacyHost] {
+					ownedOrphan = true
+				}
+			}
+			if !ownedOrphan {
+				continue
+			}
+			if delErr := m.deleteRoutingDomainCascade(ctx, apiBase, token, item.UUID); delErr != nil {
+				log.Printf("axisnow orphan routing domain cleanup warning account=%s uuid=%s host=%s error=%v", acc.ID, item.UUID, item.Domain, delErr)
+			} else {
+				deleted++
+				if activeRemoteCount > 0 {
+					activeRemoteCount--
+				}
+				log.Printf("axisnow reclaimed orphaned routing domain account=%s uuid=%s host=%s desc=%q", acc.ID, item.UUID, item.Domain, item.Description)
 			}
 		}
-		if !ownedOrphan {
-			continue
+		remoteCounts[acc.ID] = activeRemoteCount
+	}
+	if len(remoteCounts) > 0 {
+		m.cfgMu.Lock()
+		fresh := m.store.LoadAxisNowDNS(ctx)
+		dirty := false
+		for i := range fresh.Accounts {
+			if cnt, ok := remoteCounts[fresh.Accounts[i].ID]; ok && fresh.Accounts[i].RemoteRoutingCount != cnt {
+				fresh.Accounts[i].RemoteRoutingCount = cnt
+				dirty = true
+			}
 		}
-		if delErr := m.deleteRoutingDomainCascade(ctx, apiBase, token, item.UUID); delErr != nil {
-			log.Printf("axisnow orphan routing domain cleanup warning uuid=%s host=%s error=%v", item.UUID, item.Domain, delErr)
-		} else {
-			deleted++
-			log.Printf("axisnow reclaimed orphaned routing domain uuid=%s host=%s desc=%q", item.UUID, item.Domain, item.Description)
+		if dirty {
+			_ = m.store.SaveAxisNowDNS(ctx, fresh)
 		}
+		m.cfgMu.Unlock()
 	}
 	return deleted
 }
@@ -2964,7 +3890,7 @@ func (m *axisnowDNSManager) evaluateEdgeDomainsSmartDNS(ctx context.Context, now
 		return 0, nil
 	}
 	stored := m.store.LoadAxisNowDNS(ctx)
-	if !stored.Enabled || stored.EncryptedToken == "" {
+	if !stored.HasActiveAccount() {
 		return 0, nil
 	}
 	domains, err := m.store.ListEdgeDomains(ctx)
@@ -3008,6 +3934,31 @@ type axisnowDNSUpdateRequest struct {
 	CachedProviders       []axisnowProviderInfo `json:"cached_providers,omitempty"`
 }
 
+func populateDefaultProviderFromTest(acc *axisnowAccountStored, providers []axisnowProviderInfo) {
+	if acc == nil || acc.DefaultProviderUUID != "" || len(providers) == 0 {
+		return
+	}
+	for _, p := range providers {
+		if normalizeAxisNowProviderSource(p.ProviderSource) == "platform" && len(p.Zones) > 0 {
+			acc.DefaultProviderUUID = p.UUID
+			acc.DefaultProviderSource = "platform"
+			acc.DefaultProviderType = p.Type
+			acc.DefaultZoneUUID = p.Zones[0].UUID
+			acc.DefaultZoneName = normalizeDomainHostname(p.Zones[0].Zone)
+			acc.DefaultZonePlan = p.Zones[0].Plan
+			return
+		}
+	}
+	acc.DefaultProviderUUID = providers[0].UUID
+	acc.DefaultProviderSource = normalizeAxisNowProviderSource(providers[0].ProviderSource)
+	acc.DefaultProviderType = providers[0].Type
+	if len(providers[0].Zones) > 0 {
+		acc.DefaultZoneUUID = providers[0].Zones[0].UUID
+		acc.DefaultZoneName = normalizeDomainHostname(providers[0].Zones[0].Zone)
+		acc.DefaultZonePlan = providers[0].Zones[0].Plan
+	}
+}
+
 func (a *adminServer) handleAxisNowDNS(w http.ResponseWriter, r *http.Request) {
 	if a.gateway.axisnow == nil {
 		a.writeError(w, http.StatusServiceUnavailable, "AxisNow DNS manager unavailable")
@@ -3016,7 +3967,7 @@ func (a *adminServer) handleAxisNowDNS(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		stored := a.store.LoadAxisNowDNS(r.Context())
-		a.writeJSON(w, http.StatusOK, stored.axisnowDNSSettings)
+		a.writeJSON(w, http.StatusOK, a.store.BuildSanitizedAxisNowSettings(r.Context(), stored))
 	case http.MethodPut:
 		if !sameOriginRequest(r) {
 			a.writeError(w, http.StatusForbidden, "same-origin request required")
@@ -3032,90 +3983,557 @@ func (a *adminServer) handleAxisNowDNS(w http.ResponseWriter, r *http.Request) {
 			a.writeError(w, http.StatusBadRequest, baseErr.Error())
 			return
 		}
+		var probeAccountID, newPlainToken, probeBase string
+		var probedOK bool
+		var probedRes axisnowTestResult
 		a.gateway.axisnow.cfgMu.Lock()
 		stored := a.store.LoadAxisNowDNS(r.Context())
-		if !strings.EqualFold(validatedBase, stored.APIBase) && strings.TrimSpace(req.Token) == "" && !req.ClearToken && stored.EncryptedToken != "" {
-			a.gateway.axisnow.cfgMu.Unlock()
-			a.writeError(w, http.StatusBadRequest, "修改 AxisNow API 地址时请重新填写 API Token")
-			return
-		}
-		stored.Enabled = req.Enabled
-		stored.APIBase = validatedBase
-		stored.DefaultProviderUUID = strings.TrimSpace(req.DefaultProviderUUID)
-		if strings.TrimSpace(req.DefaultProviderSource) != "" {
-			stored.DefaultProviderSource = normalizeAxisNowProviderSource(req.DefaultProviderSource)
-		}
-		stored.DefaultProviderType = strings.TrimSpace(req.DefaultProviderType)
-		stored.DefaultZoneUUID = strings.TrimSpace(req.DefaultZoneUUID)
-		stored.DefaultZoneName = normalizeDomainHostname(req.DefaultZoneName)
-		stored.DefaultZonePlan = strings.TrimSpace(req.DefaultZonePlan)
-		if req.TokenName != "" {
-			stored.TokenName = strings.TrimSpace(req.TokenName)
-		}
-		if req.TenantUUID != "" {
-			stored.TenantUUID = strings.TrimSpace(req.TenantUUID)
-		}
-		if len(req.CachedProviders) > 0 {
-			stored.CachedProviders = req.CachedProviders
-		}
 
-		newPlainToken := ""
-		if req.ClearToken {
-			stored.EncryptedToken = ""
-			stored.TokenName = ""
-			stored.TenantUUID = ""
-			stored.CachedProviders = []axisnowProviderInfo{}
-		} else if strings.TrimSpace(req.Token) != "" {
-			newPlainToken = strings.TrimSpace(req.Token)
-			enc, err := a.gateway.axisnow.cipher.Encrypt(newPlainToken)
-			if err != nil {
+		// Keep backward compatibility with legacy single-token PUT payloads while preserving multi-account pool.
+		hasLegacyMutation := strings.TrimSpace(req.Token) != "" || req.ClearToken ||
+			strings.TrimSpace(req.DefaultProviderUUID) != "" || strings.TrimSpace(req.APIBase) != ""
+		if hasLegacyMutation {
+			primID := stored.PrimaryAccountID()
+			primIdx := -1
+			for i := range stored.Accounts {
+				if stored.Accounts[i].ID == primID {
+					primIdx = i
+					break
+				}
+			}
+			if primIdx >= 0 && !strings.EqualFold(validatedBase, stored.Accounts[primIdx].APIBase) && strings.TrimSpace(req.APIBase) != "" &&
+				strings.TrimSpace(req.Token) == "" && !req.ClearToken && stored.Accounts[primIdx].EncryptedToken != "" {
 				a.gateway.axisnow.cfgMu.Unlock()
-				a.writeError(w, http.StatusInternalServerError, "failed to encrypt AxisNow API token")
+				a.writeError(w, http.StatusBadRequest, "修改 AxisNow API 地址时请重新填写 API Token")
 				return
 			}
-			stored.EncryptedToken = enc
+			if primIdx >= 0 && strings.TrimSpace(req.APIBase) != "" {
+				probeBase = validatedBase
+			} else if primIdx >= 0 {
+				probeBase = stored.Accounts[primIdx].APIBase
+			} else {
+				probeBase = validatedBase
+			}
+			if !req.ClearToken && strings.TrimSpace(req.Token) != "" {
+				newPlainToken = strings.TrimSpace(req.Token)
+				if primIdx >= 0 {
+					probeAccountID = stored.Accounts[primIdx].ID
+				} else {
+					probeAccountID = axisnowDefaultAccountID
+				}
+			}
 		}
 		a.gateway.axisnow.cfgMu.Unlock()
 
-		// Probe AxisNow outside cfgMu to avoid blocking concurrent config reads
 		if newPlainToken != "" {
-			if testRes, tErr := a.gateway.axisnow.TestConnection(r.Context(), newPlainToken, stored.APIBase); tErr == nil {
-				stored.TokenName = testRes.TokenName
-				stored.TenantUUID = testRes.TenantUUID
-				if len(testRes.Providers) > 0 {
-					stored.CachedProviders = testRes.Providers
+			if testRes, tErr := a.gateway.axisnow.TestConnectionForAccount(r.Context(), probeAccountID, newPlainToken, probeBase); tErr == nil {
+				probedOK = true
+				probedRes = testRes
+			}
+		}
+
+		// Re-load fresh stored config right before applying mutations so concurrent multi-account edits are never overwritten.
+		a.gateway.axisnow.cfgMu.Lock()
+		fresh := a.store.LoadAxisNowDNS(r.Context())
+		fresh.Enabled = req.Enabled
+		if hasLegacyMutation {
+			primID := fresh.PrimaryAccountID()
+			primIdx := -1
+			for i := range fresh.Accounts {
+				if fresh.Accounts[i].ID == primID {
+					primIdx = i
+					break
 				}
-				if stored.DefaultProviderUUID == "" && len(testRes.Providers) > 0 {
-					for _, p := range testRes.Providers {
-						if p.ProviderSource == "platform" && len(p.Zones) > 0 {
-							stored.DefaultProviderUUID = p.UUID
-							stored.DefaultProviderSource = "platform"
-							stored.DefaultProviderType = p.Type
-							stored.DefaultZoneUUID = p.Zones[0].UUID
-							stored.DefaultZoneName = p.Zones[0].Zone
-							stored.DefaultZonePlan = p.Zones[0].Plan
-							break
+			}
+			if req.ClearToken {
+				if primIdx >= 0 {
+					fresh.Accounts[primIdx].EncryptedToken = ""
+					fresh.Accounts[primIdx].TokenName = ""
+					fresh.Accounts[primIdx].TenantUUID = ""
+					fresh.Accounts[primIdx].CachedProviders = []axisnowProviderInfo{}
+				}
+				fresh.EncryptedToken = ""
+			} else if primIdx < 0 && newPlainToken != "" {
+				fresh.Accounts = append(fresh.Accounts, axisnowAccountStored{
+					axisnowAccount: axisnowAccount{
+						ID:                axisnowDefaultAccountID,
+						Name:              firstNonEmptyStr(strings.TrimSpace(req.TokenName), "默认账户"),
+						Enabled:           true,
+						APIBase:           validatedBase,
+						MaxRoutingDomains: axisnowDefaultMaxRoutingCount,
+					},
+				})
+				primIdx = len(fresh.Accounts) - 1
+			}
+			if primIdx >= 0 {
+				acc := &fresh.Accounts[primIdx]
+				if strings.TrimSpace(req.APIBase) != "" {
+					acc.APIBase = validatedBase
+				}
+				if strings.TrimSpace(req.DefaultProviderUUID) != "" {
+					acc.DefaultProviderUUID = strings.TrimSpace(req.DefaultProviderUUID)
+					if strings.TrimSpace(req.DefaultProviderSource) != "" {
+						acc.DefaultProviderSource = normalizeAxisNowProviderSource(req.DefaultProviderSource)
+					}
+					acc.DefaultProviderType = strings.TrimSpace(req.DefaultProviderType)
+					acc.DefaultZoneUUID = strings.TrimSpace(req.DefaultZoneUUID)
+					acc.DefaultZoneName = normalizeDomainHostname(req.DefaultZoneName)
+					acc.DefaultZonePlan = strings.TrimSpace(req.DefaultZonePlan)
+				}
+				if req.TokenName != "" {
+					acc.TokenName = strings.TrimSpace(req.TokenName)
+				}
+				if req.TenantUUID != "" {
+					acc.TenantUUID = strings.TrimSpace(req.TenantUUID)
+				}
+				if len(req.CachedProviders) > 0 {
+					acc.CachedProviders = req.CachedProviders
+				}
+				if newPlainToken != "" {
+					enc, err := a.gateway.axisnow.cipher.Encrypt(newPlainToken)
+					if err != nil {
+						a.gateway.axisnow.cfgMu.Unlock()
+						a.writeError(w, http.StatusInternalServerError, "failed to encrypt AxisNow API token")
+						return
+					}
+					acc.EncryptedToken = enc
+					acc.Enabled = true
+					if probedOK {
+						acc.TokenName = probedRes.TokenName
+						acc.TenantUUID = probedRes.TenantUUID
+						acc.RemoteRoutingCount = probedRes.RemoteRoutingCount
+						if len(probedRes.Providers) > 0 {
+							acc.CachedProviders = probedRes.Providers
+							populateDefaultProviderFromTest(acc, probedRes.Providers)
 						}
 					}
 				}
 			}
 		}
-
-		a.gateway.axisnow.cfgMu.Lock()
-		fresh := a.store.LoadAxisNowDNS(r.Context())
-		stored.LastSyncAt = fresh.LastSyncAt
-		stored.LastError = fresh.LastError
-		saveErr := a.store.SaveAxisNowDNS(r.Context(), stored)
+		normalizeAxisNowStored(&fresh)
+		saveErr := a.store.SaveAxisNowDNS(r.Context(), fresh)
 		a.gateway.axisnow.cfgMu.Unlock()
 		if saveErr != nil {
 			a.writeError(w, http.StatusInternalServerError, "failed to save AxisNow DNS settings")
 			return
 		}
 		a.gateway.axisnow.clearSyncCache()
-		a.auditRequest(r, "axisnow_dns.update", stored.DefaultZoneName, fmt.Sprintf("enabled=%t provider=%s", stored.Enabled, stored.DefaultProviderType), true)
-		a.writeJSON(w, http.StatusOK, stored.axisnowDNSSettings)
+		sanitized := a.store.BuildSanitizedAxisNowSettings(r.Context(), fresh)
+		a.auditRequest(r, "axisnow_dns.update", sanitized.DefaultZoneName, fmt.Sprintf("enabled=%t accounts=%d", sanitized.Enabled, len(sanitized.Accounts)), true)
+		a.writeJSON(w, http.StatusOK, sanitized)
 	default:
 		a.methodNotAllowed(w, http.MethodGet+", "+http.MethodPut)
+	}
+}
+
+func (a *adminServer) handleAxisNowDNSAccounts(w http.ResponseWriter, r *http.Request) {
+	if a.gateway.axisnow == nil {
+		a.writeError(w, http.StatusServiceUnavailable, "AxisNow DNS manager unavailable")
+		return
+	}
+	if r.Method != http.MethodPost {
+		a.methodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if !sameOriginRequest(r) {
+		a.writeError(w, http.StatusForbidden, "same-origin request required")
+		return
+	}
+	var req struct {
+		Name                  string `json:"name"`
+		Token                 string `json:"token"`
+		APIBase               string `json:"api_base"`
+		Enabled               *bool  `json:"enabled"`
+		MaxRoutingDomains     int    `json:"max_routing_domains"`
+		DefaultProviderUUID   string `json:"default_provider_uuid"`
+		DefaultProviderSource string `json:"default_provider_source"`
+		DefaultProviderType   string `json:"default_provider_type"`
+		DefaultZoneUUID       string `json:"default_zone_uuid"`
+		DefaultZoneName       string `json:"default_zone_name"`
+		DefaultZonePlan       string `json:"default_zone_plan"`
+	}
+	if err := decodeAdminJSON(w, r, &req); err != nil {
+		a.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	plainToken := strings.TrimSpace(req.Token)
+	if plainToken == "" {
+		a.writeError(w, http.StatusBadRequest, "请填写 AxisNow API Token")
+		return
+	}
+	validatedBase, baseErr := validateAxisNowAPIBase(req.APIBase)
+	if baseErr != nil {
+		a.writeError(w, http.StatusBadRequest, baseErr.Error())
+		return
+	}
+
+	// Verify connectivity & discover providers before committing account
+	testRes, err := a.gateway.axisnow.TestConnectionForAccount(r.Context(), "", plainToken, validatedBase)
+	if err != nil {
+		a.auditRequest(r, "axisnow.account_create", req.Name, err.Error(), false)
+		a.writeError(w, http.StatusBadGateway, fmt.Sprintf("AxisNow API Token 验证失败：%v", err))
+		return
+	}
+	enc, err := a.gateway.axisnow.cipher.Encrypt(plainToken)
+	if err != nil {
+		a.writeError(w, http.StatusInternalServerError, "failed to encrypt AxisNow API token")
+		return
+	}
+	rawID, err := generateRandomHex(5)
+	if err != nil {
+		a.writeError(w, http.StatusInternalServerError, "failed to allocate account id")
+		return
+	}
+	accID := "an_" + rawID
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	accName := truncateRunes(firstNonEmptyStr(strings.TrimSpace(req.Name), strings.TrimSpace(testRes.TokenName), "AxisNow 账户"), 48)
+	newAcc := axisnowAccountStored{
+		axisnowAccount: axisnowAccount{
+			ID:                    accID,
+			Name:                  accName,
+			Enabled:               enabled,
+			TokenSet:              true,
+			APIBase:               validatedBase,
+			TokenName:             strings.TrimSpace(testRes.TokenName),
+			TenantUUID:            strings.TrimSpace(testRes.TenantUUID),
+			DefaultProviderUUID:   strings.TrimSpace(req.DefaultProviderUUID),
+			DefaultProviderSource: normalizeAxisNowProviderSource(req.DefaultProviderSource),
+			DefaultProviderType:   strings.TrimSpace(req.DefaultProviderType),
+			DefaultZoneUUID:       strings.TrimSpace(req.DefaultZoneUUID),
+			DefaultZoneName:       normalizeDomainHostname(req.DefaultZoneName),
+			DefaultZonePlan:       strings.TrimSpace(req.DefaultZonePlan),
+			CachedProviders:       testRes.Providers,
+			MaxRoutingDomains:     normalizeAxisNowMaxQuota(req.MaxRoutingDomains),
+			RemoteRoutingCount:    testRes.RemoteRoutingCount,
+		},
+		EncryptedToken: enc,
+	}
+	populateDefaultProviderFromTest(&newAcc, testRes.Providers)
+
+	a.gateway.axisnow.cfgMu.Lock()
+	stored := a.store.LoadAxisNowDNS(r.Context())
+	if len(stored.Accounts) == 0 && enabled {
+		stored.Enabled = true
+	}
+	stored.Accounts = append(stored.Accounts, newAcc)
+	normalizeAxisNowStored(&stored)
+	saveErr := a.store.SaveAxisNowDNS(r.Context(), stored)
+	a.gateway.axisnow.cfgMu.Unlock()
+	if saveErr != nil {
+		a.writeError(w, http.StatusInternalServerError, "failed to save AxisNow account")
+		return
+	}
+	a.gateway.axisnow.clearSyncCache()
+	sanitized := a.store.BuildSanitizedAxisNowSettings(r.Context(), stored)
+	var pubAcc axisnowAccount
+	for _, item := range sanitized.Accounts {
+		if item.ID == accID {
+			pubAcc = item
+			break
+		}
+	}
+	a.auditRequest(r, "axisnow.account_create", accName, fmt.Sprintf("id=%s quota=%d remote=%d", accID, pubAcc.MaxRoutingDomains, pubAcc.RemoteRoutingCount), true)
+	a.writeJSON(w, http.StatusCreated, map[string]any{
+		"ok":       true,
+		"account":  pubAcc,
+		"settings": sanitized,
+	})
+}
+
+func (a *adminServer) handleAxisNowDNSAccountItem(w http.ResponseWriter, r *http.Request) {
+	if a.gateway.axisnow == nil {
+		a.writeError(w, http.StatusServiceUnavailable, "AxisNow DNS manager unavailable")
+		return
+	}
+	remainder := strings.TrimPrefix(r.URL.Path, "/_admin/api/axisnow-dns/accounts/")
+	parts := strings.Split(remainder, "/")
+	accID := strings.TrimSpace(parts[0])
+	if accID == "" || len(accID) > 48 {
+		a.writeError(w, http.StatusBadRequest, "invalid account id")
+		return
+	}
+
+	if len(parts) == 2 && parts[1] == "test" {
+		if r.Method != http.MethodPost {
+			a.methodNotAllowed(w, http.MethodPost)
+			return
+		}
+		if !sameOriginRequest(r) {
+			a.writeError(w, http.StatusForbidden, "same-origin request required")
+			return
+		}
+		var req struct {
+			Token   string `json:"token"`
+			APIBase string `json:"api_base"`
+		}
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req)
+		res, err := a.gateway.axisnow.TestConnectionForAccount(r.Context(), accID, req.Token, req.APIBase)
+		if err != nil {
+			a.auditRequest(r, "axisnow.account_test", accID, err.Error(), false)
+			a.writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		if strings.TrimSpace(req.Token) == "" {
+			a.gateway.axisnow.cfgMu.Lock()
+			stored := a.store.LoadAxisNowDNS(r.Context())
+			for i := range stored.Accounts {
+				if stored.Accounts[i].ID != accID {
+					continue
+				}
+				stored.Accounts[i].TokenName = res.TokenName
+				stored.Accounts[i].TenantUUID = res.TenantUUID
+				stored.Accounts[i].RemoteRoutingCount = res.RemoteRoutingCount
+				stored.Accounts[i].LastError = ""
+				if len(res.Providers) > 0 {
+					stored.Accounts[i].CachedProviders = res.Providers
+					populateDefaultProviderFromTest(&stored.Accounts[i], res.Providers)
+				}
+				_ = a.store.SaveAxisNowDNS(r.Context(), stored)
+				break
+			}
+			a.gateway.axisnow.cfgMu.Unlock()
+		}
+		stored := a.store.LoadAxisNowDNS(r.Context())
+		sanitized := a.store.BuildSanitizedAxisNowSettings(r.Context(), stored)
+		var pubAcc axisnowAccount
+		for _, item := range sanitized.Accounts {
+			if item.ID == accID {
+				pubAcc = item
+				break
+			}
+		}
+		a.auditRequest(r, "axisnow.account_test", firstNonEmptyStr(pubAcc.Name, accID), fmt.Sprintf("remote=%d providers=%d", res.RemoteRoutingCount, len(res.Providers)), true)
+		a.writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"test":     res,
+			"account":  pubAcc,
+			"settings": sanitized,
+		})
+		return
+	}
+
+	if len(parts) != 1 {
+		a.writeError(w, http.StatusNotFound, "AxisNow account route not found")
+		return
+	}
+
+	switch r.Method {
+	case http.MethodPut:
+		if !sameOriginRequest(r) {
+			a.writeError(w, http.StatusForbidden, "same-origin request required")
+			return
+		}
+		var req struct {
+			Name                  *string `json:"name"`
+			Token                 string  `json:"token"`
+			APIBase               string  `json:"api_base"`
+			Enabled               *bool   `json:"enabled"`
+			MaxRoutingDomains     *int    `json:"max_routing_domains"`
+			DefaultProviderUUID   *string `json:"default_provider_uuid"`
+			DefaultProviderSource *string `json:"default_provider_source"`
+			DefaultProviderType   *string `json:"default_provider_type"`
+			DefaultZoneUUID       *string `json:"default_zone_uuid"`
+			DefaultZoneName       *string `json:"default_zone_name"`
+			DefaultZonePlan       *string `json:"default_zone_plan"`
+		}
+		if err := decodeAdminJSON(w, r, &req); err != nil {
+			a.writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		a.gateway.axisnow.cfgMu.Lock()
+		stored := a.store.LoadAxisNowDNS(r.Context())
+		targetIdx := -1
+		for i := range stored.Accounts {
+			if stored.Accounts[i].ID == accID {
+				targetIdx = i
+				break
+			}
+		}
+		if targetIdx < 0 {
+			a.gateway.axisnow.cfgMu.Unlock()
+			a.writeError(w, http.StatusNotFound, "AxisNow 账户不存在")
+			return
+		}
+		curAcc := stored.Accounts[targetIdx]
+		newBase := curAcc.APIBase
+		if strings.TrimSpace(req.APIBase) != "" {
+			validated, baseErr := validateAxisNowAPIBase(req.APIBase)
+			if baseErr != nil {
+				a.gateway.axisnow.cfgMu.Unlock()
+				a.writeError(w, http.StatusBadRequest, baseErr.Error())
+				return
+			}
+			if !strings.EqualFold(validated, curAcc.APIBase) && strings.TrimSpace(req.Token) == "" && curAcc.EncryptedToken != "" {
+				a.gateway.axisnow.cfgMu.Unlock()
+				a.writeError(w, http.StatusBadRequest, "修改 AxisNow API 地址时请重新填写 API Token")
+				return
+			}
+			newBase = validated
+		}
+		newPlainToken := strings.TrimSpace(req.Token)
+		a.gateway.axisnow.cfgMu.Unlock()
+
+		var testRes *axisnowTestResult
+		if newPlainToken != "" {
+			res, tErr := a.gateway.axisnow.TestConnectionForAccount(r.Context(), accID, newPlainToken, newBase)
+			if tErr != nil {
+				a.writeError(w, http.StatusBadGateway, fmt.Sprintf("新 Token 验证失败：%v", tErr))
+				return
+			}
+			testRes = &res
+		}
+
+		a.gateway.axisnow.cfgMu.Lock()
+		stored = a.store.LoadAxisNowDNS(r.Context())
+		targetIdx = -1
+		for i := range stored.Accounts {
+			if stored.Accounts[i].ID == accID {
+				targetIdx = i
+				break
+			}
+		}
+		if targetIdx < 0 {
+			a.gateway.axisnow.cfgMu.Unlock()
+			a.writeError(w, http.StatusNotFound, "AxisNow 账户不存在")
+			return
+		}
+		acc := &stored.Accounts[targetIdx]
+		acc.APIBase = newBase
+		if req.Name != nil {
+			if trimmed := truncateRunes(strings.TrimSpace(*req.Name), 48); trimmed != "" {
+				acc.Name = trimmed
+			}
+		}
+		if req.Enabled != nil {
+			acc.Enabled = *req.Enabled
+		}
+		if req.MaxRoutingDomains != nil {
+			acc.MaxRoutingDomains = normalizeAxisNowMaxQuota(*req.MaxRoutingDomains)
+		}
+		if req.DefaultProviderUUID != nil {
+			acc.DefaultProviderUUID = strings.TrimSpace(*req.DefaultProviderUUID)
+			if req.DefaultProviderSource != nil {
+				acc.DefaultProviderSource = normalizeAxisNowProviderSource(*req.DefaultProviderSource)
+			}
+			if req.DefaultProviderType != nil {
+				acc.DefaultProviderType = strings.TrimSpace(*req.DefaultProviderType)
+			}
+			if req.DefaultZoneUUID != nil {
+				acc.DefaultZoneUUID = strings.TrimSpace(*req.DefaultZoneUUID)
+			}
+			if req.DefaultZoneName != nil {
+				acc.DefaultZoneName = normalizeDomainHostname(*req.DefaultZoneName)
+			}
+			if req.DefaultZonePlan != nil {
+				acc.DefaultZonePlan = strings.TrimSpace(*req.DefaultZonePlan)
+			}
+		}
+		if newPlainToken != "" {
+			enc, err := a.gateway.axisnow.cipher.Encrypt(newPlainToken)
+			if err != nil {
+				a.gateway.axisnow.cfgMu.Unlock()
+				a.writeError(w, http.StatusInternalServerError, "failed to encrypt AxisNow API token")
+				return
+			}
+			acc.EncryptedToken = enc
+			acc.LastError = ""
+			if testRes != nil {
+				acc.TokenName = testRes.TokenName
+				acc.TenantUUID = testRes.TenantUUID
+				acc.RemoteRoutingCount = testRes.RemoteRoutingCount
+				if len(testRes.Providers) > 0 {
+					acc.CachedProviders = testRes.Providers
+					populateDefaultProviderFromTest(acc, testRes.Providers)
+				}
+			}
+		}
+		normalizeAxisNowStored(&stored)
+		saveErr := a.store.SaveAxisNowDNS(r.Context(), stored)
+		a.gateway.axisnow.cfgMu.Unlock()
+		if saveErr != nil {
+			a.writeError(w, http.StatusInternalServerError, "failed to update AxisNow account")
+			return
+		}
+		a.gateway.axisnow.clearSyncCache()
+		sanitized := a.store.BuildSanitizedAxisNowSettings(r.Context(), stored)
+		var pubAcc axisnowAccount
+		for _, item := range sanitized.Accounts {
+			if item.ID == accID {
+				pubAcc = item
+				break
+			}
+		}
+		a.auditRequest(r, "axisnow.account_update", pubAcc.Name, fmt.Sprintf("id=%s enabled=%t quota=%d", accID, pubAcc.Enabled, pubAcc.MaxRoutingDomains), true)
+		a.writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"account":  pubAcc,
+			"settings": sanitized,
+		})
+	case http.MethodDelete:
+		if !sameOriginRequest(r) {
+			a.writeError(w, http.StatusForbidden, "same-origin request required")
+			return
+		}
+		forceDelete := r.URL.Query().Get("force") == "1"
+		a.gateway.axisnow.cfgMu.Lock()
+		stored := a.store.LoadAxisNowDNS(r.Context())
+		primID := stored.PrimaryAccountID()
+		var targetName string
+		targetIdx := -1
+		for i := range stored.Accounts {
+			if stored.Accounts[i].ID == accID {
+				targetIdx = i
+				targetName = stored.Accounts[i].Name
+				break
+			}
+		}
+		if targetIdx < 0 {
+			a.gateway.axisnow.cfgMu.Unlock()
+			a.writeError(w, http.StatusNotFound, "AxisNow 账户不存在")
+			return
+		}
+		if !forceDelete {
+			if domains, dErr := a.store.ListEdgeDomains(r.Context()); dErr == nil {
+				var activeHosts []string
+				for _, dom := range domains {
+					if dom.DNSMode != domainDNSAxisNowSmart || dom.SmartDNS == nil {
+						continue
+					}
+					domAccID := strings.TrimSpace(dom.SmartDNS.AccountID)
+					if domAccID == "" && dom.SmartDNS.RoutingDomainUUID != "" {
+						domAccID = primID
+					}
+					if domAccID == accID {
+						activeHosts = append(activeHosts, dom.Domain)
+					}
+				}
+				if len(activeHosts) > 0 {
+					a.gateway.axisnow.cfgMu.Unlock()
+					a.writeError(w, http.StatusConflict, fmt.Sprintf("该账户当前绑定着 %d 个智能解析域名（%s），请先切换域名解析方式或改用其他账户", len(activeHosts), strings.Join(activeHosts, ", ")))
+					return
+				}
+			}
+		}
+		stored.Accounts = append(stored.Accounts[:targetIdx], stored.Accounts[targetIdx+1:]...)
+		normalizeAxisNowStored(&stored)
+		saveErr := a.store.SaveAxisNowDNS(r.Context(), stored)
+		a.gateway.axisnow.cfgMu.Unlock()
+		if saveErr != nil {
+			a.writeError(w, http.StatusInternalServerError, "failed to delete AxisNow account")
+			return
+		}
+		a.gateway.axisnow.clearSyncCache()
+		sanitized := a.store.BuildSanitizedAxisNowSettings(r.Context(), stored)
+		a.auditRequest(r, "axisnow.account_delete", targetName, "id="+accID, true)
+		a.writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"settings": sanitized,
+		})
+	default:
+		a.methodNotAllowed(w, http.MethodPut+", "+http.MethodDelete)
 	}
 }
 
@@ -3133,29 +4551,39 @@ func (a *adminServer) handleAxisNowDNSTest(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req struct {
-		Token   string `json:"token"`
-		APIBase string `json:"api_base"`
+		AccountID string `json:"account_id"`
+		Token     string `json:"token"`
+		APIBase   string `json:"api_base"`
 	}
 	if err := decodeAdminJSON(w, r, &req); err != nil {
 		a.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	res, err := a.gateway.axisnow.TestConnection(r.Context(), req.Token, req.APIBase)
+	res, err := a.gateway.axisnow.TestConnectionForAccount(r.Context(), req.AccountID, req.Token, req.APIBase)
 	if err != nil {
 		a.writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	// Persist freshly discovered providers if token was already saved
+	// Persist freshly discovered providers/quota if token was already saved
 	if strings.TrimSpace(req.Token) == "" {
 		a.gateway.axisnow.cfgMu.Lock()
 		stored := a.store.LoadAxisNowDNS(r.Context())
-		if stored.EncryptedToken != "" {
-			stored.TokenName = res.TokenName
-			stored.TenantUUID = res.TenantUUID
-			if len(res.Providers) > 0 {
-				stored.CachedProviders = res.Providers
+		targetID := strings.TrimSpace(req.AccountID)
+		if targetID == "" {
+			targetID = stored.PrimaryAccountID()
+		}
+		for i := range stored.Accounts {
+			if stored.Accounts[i].ID == targetID && stored.Accounts[i].EncryptedToken != "" {
+				stored.Accounts[i].TokenName = res.TokenName
+				stored.Accounts[i].TenantUUID = res.TenantUUID
+				stored.Accounts[i].RemoteRoutingCount = res.RemoteRoutingCount
+				if len(res.Providers) > 0 {
+					stored.Accounts[i].CachedProviders = res.Providers
+					populateDefaultProviderFromTest(&stored.Accounts[i], res.Providers)
+				}
+				_ = a.store.SaveAxisNowDNS(r.Context(), stored)
+				break
 			}
-			_ = a.store.SaveAxisNowDNS(r.Context(), stored)
 		}
 		a.gateway.axisnow.cfgMu.Unlock()
 	}
@@ -3201,14 +4629,14 @@ func (a *adminServer) handleAxisNowDNSSync(w http.ResponseWriter, r *http.Reques
 
 /* -------------------- Reusable Smart DNS Profiles (smart_dns_profiles) -------------------- */
 
-const smartDNSProfileSelectCols = `id,name,description,provider_uuid,provider_source,provider_type,zone_uuid,zone_name,zone_plan,auto_cf_cname,lines_json,created_at,updated_at`
+const smartDNSProfileSelectCols = `id,name,description,account_id,provider_uuid,provider_source,provider_type,zone_uuid,zone_name,zone_plan,auto_cf_cname,lines_json,created_at,updated_at`
 
 func scanSmartDNSProfile(scanner rowScanner) (smartDNSProfileRecord, error) {
 	var rec smartDNSProfileRecord
 	var autoCFInt int
 	var linesRaw string
 	err := scanner.Scan(
-		&rec.ID, &rec.Name, &rec.Description,
+		&rec.ID, &rec.Name, &rec.Description, &rec.AccountID,
 		&rec.ProviderUUID, &rec.ProviderSource, &rec.ProviderType,
 		&rec.ZoneUUID, &rec.ZoneName, &rec.ZonePlan,
 		&autoCFInt, &linesRaw, &rec.CreatedAt, &rec.UpdatedAt,
@@ -3216,6 +4644,7 @@ func scanSmartDNSProfile(scanner rowScanner) (smartDNSProfileRecord, error) {
 	if err != nil {
 		return smartDNSProfileRecord{}, err
 	}
+	rec.AccountID = strings.TrimSpace(rec.AccountID)
 	rec.AutoCFCNAME = autoCFInt == 1
 	rec.ProviderSource = normalizeAxisNowProviderSource(rec.ProviderSource)
 	if strings.TrimSpace(linesRaw) != "" {
@@ -3236,6 +4665,7 @@ func normalizeSmartDNSProfileInput(rec smartDNSProfileRecord) (smartDNSProfileRe
 		return smartDNSProfileRecord{}, errors.New("分流方案名称不能为空")
 	}
 	rec.Description = truncateRunes(strings.TrimSpace(rec.Description), 200)
+	rec.AccountID = strings.TrimSpace(rec.AccountID)
 	rec.ProviderUUID = strings.TrimSpace(rec.ProviderUUID)
 	rec.ProviderSource = normalizeAxisNowProviderSource(rec.ProviderSource)
 	rec.ProviderType = strings.TrimSpace(rec.ProviderType)
@@ -3265,9 +4695,14 @@ func applySmartDNSProfileToDomain(prof smartDNSProfileRecord, existing *edgeDoma
 	if preserveAutoCF && existing != nil {
 		autoCF = existing.AutoCFCNAME
 	}
+	accID := strings.TrimSpace(prof.AccountID)
+	if accID == "" && existing != nil {
+		accID = strings.TrimSpace(existing.AccountID)
+	}
 	merged := &edgeDomainSmartDNS{
 		ProfileID:      prof.ID,
 		ProfileName:    prof.Name,
+		AccountID:      accID,
 		ProviderUUID:   prof.ProviderUUID,
 		ProviderSource: prof.ProviderSource,
 		ProviderType:   prof.ProviderType,
@@ -3278,6 +4713,20 @@ func applySmartDNSProfileToDomain(prof smartDNSProfileRecord, existing *edgeDoma
 		Lines:          make([]smartDNSLineRule, len(prof.Lines)),
 	}
 	copy(merged.Lines, prof.Lines)
+	// When profile is auto-account and domain was already provisioned onto an overflowed account,
+	// preserve the provisioned provider/zone UUIDs if the provider type matches so it never thrashes!
+	if prof.AccountID == "" && existing != nil && existing.RoutingDomainUUID != "" && existing.ProviderUUID != "" &&
+		(prof.ProviderType == "" || strings.EqualFold(prof.ProviderType, existing.ProviderType)) &&
+		(prof.ProviderSource == "" || strings.EqualFold(prof.ProviderSource, existing.ProviderSource)) {
+		merged.ProviderUUID = existing.ProviderUUID
+		merged.ZoneUUID = existing.ZoneUUID
+		if existing.ZoneName != "" {
+			merged.ZoneName = existing.ZoneName
+		}
+		if existing.ZonePlan != "" {
+			merged.ZonePlan = existing.ZonePlan
+		}
+	}
 	return normalizeEdgeDomainSmartDNS(merged, nil, existing)
 }
 
@@ -3319,10 +4768,10 @@ func (s *telemetryStore) CreateSmartDNSProfile(ctx context.Context, rec smartDNS
 	linesJSON, _ := json.Marshal(norm.Lines)
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO smart_dns_profiles(
-			id,name,description,provider_uuid,provider_source,provider_type,
+			id,name,description,account_id,provider_uuid,provider_source,provider_type,
 			zone_uuid,zone_name,zone_plan,auto_cf_cname,lines_json,created_at,updated_at
-		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		norm.ID, norm.Name, norm.Description,
+		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		norm.ID, norm.Name, norm.Description, norm.AccountID,
 		norm.ProviderUUID, norm.ProviderSource, norm.ProviderType,
 		norm.ZoneUUID, norm.ZoneName, norm.ZonePlan,
 		boolToInt(norm.AutoCFCNAME), string(linesJSON), norm.CreatedAt, norm.UpdatedAt,
@@ -3342,10 +4791,10 @@ func (s *telemetryStore) UpdateSmartDNSProfile(ctx context.Context, id string, r
 	linesJSON, _ := json.Marshal(norm.Lines)
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE smart_dns_profiles
-		SET name=?, description=?, provider_uuid=?, provider_source=?, provider_type=?,
+		SET name=?, description=?, account_id=?, provider_uuid=?, provider_source=?, provider_type=?,
 		    zone_uuid=?, zone_name=?, zone_plan=?, auto_cf_cname=?, lines_json=?, updated_at=?
 		WHERE id=?`,
-		norm.Name, norm.Description,
+		norm.Name, norm.Description, norm.AccountID,
 		norm.ProviderUUID, norm.ProviderSource, norm.ProviderType,
 		norm.ZoneUUID, norm.ZoneName, norm.ZonePlan,
 		boolToInt(norm.AutoCFCNAME), string(linesJSON), now, strings.TrimSpace(id),
@@ -3404,15 +4853,32 @@ func (c *clusterController) ListSmartDNSProfileViews(ctx context.Context) (smart
 	domains, _ := c.store.ListEdgeDomains(ctx)
 	cf := c.store.LoadCloudflareDNS(ctx)
 	an := c.store.LoadAxisNowDNS(ctx)
+	sanitizedAN := c.store.BuildSanitizedAxisNowSettings(ctx, an)
+
+	accNameByID := make(map[string]string, len(sanitizedAN.Accounts))
+	for _, acc := range sanitizedAN.Accounts {
+		accNameByID[acc.ID] = acc.Name
+	}
+	primAccID := an.PrimaryAccountID()
 
 	boundByProfile := make(map[string][]smartDNSBoundDomainBrief)
 	for _, d := range domains {
 		if d.DNSMode == domainDNSAxisNowSmart && d.SmartDNS != nil && d.SmartDNS.ProfileID != "" {
+			domAccID := strings.TrimSpace(d.SmartDNS.AccountID)
+			if domAccID == "" && d.SmartDNS.RoutingDomainUUID != "" {
+				domAccID = primAccID
+			}
+			domAccName := strings.TrimSpace(d.SmartDNS.AccountName)
+			if domAccName == "" && domAccID != "" {
+				domAccName = accNameByID[domAccID]
+			}
 			boundByProfile[d.SmartDNS.ProfileID] = append(boundByProfile[d.SmartDNS.ProfileID], smartDNSBoundDomainBrief{
 				ID:                d.ID,
 				Domain:            d.Domain,
 				Name:              d.Name,
 				Enabled:           d.Enabled,
+				AccountID:         domAccID,
+				AccountName:       domAccName,
 				RoutingDomainHost: d.SmartDNS.RoutingDomainHost,
 				AutoCFCNAME:       d.SmartDNS.AutoCFCNAME,
 				CFCNAMESynced:     d.SmartDNS.CFCNAMESynced,
@@ -3426,6 +4892,9 @@ func (c *clusterController) ListSmartDNSProfileViews(ctx context.Context) (smart
 
 	views := make([]smartDNSProfileView, 0, len(profiles))
 	for _, p := range profiles {
+		if p.AccountID != "" && p.AccountName == "" {
+			p.AccountName = accNameByID[p.AccountID]
+		}
 		bound := boundByProfile[p.ID]
 		if bound == nil {
 			bound = []smartDNSBoundDomainBrief{}
@@ -3437,12 +4906,14 @@ func (c *clusterController) ListSmartDNSProfileViews(ctx context.Context) (smart
 		})
 	}
 	return smartDNSProfilesListResponse{
-		AxisNowEnabled:      an.Enabled && an.EncryptedToken != "",
-		AxisNowProviderType: an.DefaultProviderType,
-		AxisNowDefaultZone:  an.DefaultZoneName,
-		AxisNowProviders:    an.CachedProviders,
+		AxisNowEnabled:      an.HasActiveAccount(),
+		AxisNowProviderType: sanitizedAN.DefaultProviderType,
+		AxisNowDefaultZone:  sanitizedAN.DefaultZoneName,
+		AxisNowProviders:    sanitizedAN.CachedProviders,
+		AxisNowAccounts:     sanitizedAN.Accounts,
 		CFEnabled:           cf.Enabled,
-		CFRootDomain:        cf.RootDomain,
+		CFRootDomain:        cf.PrimaryZoneName(),
+		CFZones:             cf.effectiveZones(),
 		Profiles:            views,
 	}, nil
 }
@@ -3650,7 +5121,7 @@ func (a *adminServer) handleSmartDNSProfileItem(w http.ResponseWriter, r *http.R
 				cp.ProfileID = ""
 				cp.ProfileName = ""
 				next.SmartDNS = &cp
-				_, _ = a.store.UpdateEdgeDomain(r.Context(), dom.ID, next)
+				_, _ = a.store.UpdateEdgeDomainPreservingCert(r.Context(), dom.ID, next)
 			}
 		}
 		a.auditRequest(r, "smart_dns_profile.bind", prof.Name, fmt.Sprintf("domains=%d", boundCount), true)
@@ -3710,7 +5181,7 @@ func (a *adminServer) handleSmartDNSProfileItem(w http.ResponseWriter, r *http.R
 					cp.ProfileID = ""
 					cp.ProfileName = ""
 					next.SmartDNS = &cp
-					_, _ = a.store.UpdateEdgeDomain(r.Context(), dom.ID, next)
+					_, _ = a.store.UpdateEdgeDomainPreservingCert(r.Context(), dom.ID, next)
 				}
 			}
 		}

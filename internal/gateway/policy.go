@@ -124,6 +124,18 @@ func (g *Gateway) reloadProxyPolicyReplacingQuota(ctx context.Context) error {
 	return nil
 }
 
+func (g *Gateway) reloadProxyPolicyReplacingQuotaQuiet(ctx context.Context) error {
+	policy, err := g.telemetry.LoadProxyPolicy(ctx)
+	if err != nil {
+		return err
+	}
+	if g.quota != nil {
+		g.quota.Replace(policy)
+	}
+	g.policy.Store(policy)
+	return nil
+}
+
 func (p *proxyPolicy) Allows(target *url.URL) bool {
 	return p.AllowsAt(target, time.Now())
 }

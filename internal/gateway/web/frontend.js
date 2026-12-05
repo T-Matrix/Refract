@@ -46,6 +46,14 @@
   const healthGroups = document.getElementById('health-groups');
   const healthUpdated = document.getElementById('health-updated');
   const healthSummaryPill = document.getElementById('health-summary-pill');
+  const domainLiveCard = document.getElementById('domain-live-card');
+  const domainLiveProto = document.getElementById('domain-live-proto');
+  const domainLiveUptime = document.getElementById('domain-live-uptime');
+  const domainLiveReping = document.getElementById('domain-live-reping');
+  const domainLiveDown = document.getElementById('domain-live-down');
+  const domainLiveWatching = document.getElementById('domain-live-watching');
+  const domainLiveTotal = document.getElementById('domain-live-total');
+  const domainLiveRTT = document.getElementById('domain-live-rtt');
   const featureCaption = document.getElementById('feature-caption');
   const themeToggle = document.getElementById('theme-toggle');
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -76,6 +84,9 @@
   let copyTimer = 0;
   let pulseTimer = 0;
   let healthTimer = 0;
+  let liveTimer = 0;
+  let lastPingAt = 0;
+  let pingInFlight = false;
   let refreshSeq = 0;
 
   function safeStorageGet(key) {
@@ -557,6 +568,122 @@
     if (healthState.version) gatewayVersion.textContent = `v${String(healthState.version).replace(/^v/, '')}`;
   }
 
+  function formatBytes(bytes) {
+    const val = Number(bytes) || 0;
+    if (val <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const exp = Math.min(units.length - 1, Math.floor(Math.log(val) / Math.log(1024)));
+    const num = val / Math.pow(1024, exp);
+    return `${num >= 100 || exp === 0 ? num.toFixed(0) : num.toFixed(num >= 10 ? 1 : 2)} ${units[exp]}`;
+  }
+
+  function formatUptime(seconds) {
+    const sec = Math.max(0, Math.floor(Number(seconds) || 0));
+    if (sec < 60) return `已运行 ${sec} 秒`;
+    if (sec < 3600) return `已运行 ${Math.floor(sec / 60)} 分钟`;
+    const hours = Math.floor(sec / 3600);
+    if (hours < 24) return `已运行 ${hours} 小时`;
+    return `已运行 ${Math.floor(hours / 24)} 天 ${hours % 24} 小时`;
+  }
+
+  function renderDomainLive(live, http3) {
+    if (!domainLiveCard) return;
+    if (gatewayRole === 'controller') {
+      domainLiveCard.hidden = true;
+      return;
+    }
+    domainLiveCard.hidden = false;
+    domainLiveCard.dataset.state = live ? 'online' : 'offline';
+    if (!live) return;
+    if (domainLiveProto) domainLiveProto.hidden = !http3;
+    if (domainLiveUptime) domainLiveUptime.textContent = formatUptime(live.uptime_seconds);
+    const downBPS = Math.max(0, Number(live.download_bps) || 0);
+    const upBPS = Math.max(0, Number(live.upload_bps) || 0);
+    const activeReqs = Math.max(0, Number(live.active_requests) || 0);
+    const watching = Math.max(0, Number(live.watching_count) || 0);
+    const downTotal = Math.max(0, Number(live.download_total) || 0);
+    const upTotal = Math.max(0, Number(live.upload_total) || 0);
+    if (domainLiveDown) {
+      domainLiveDown.textContent = `${formatBytes(downBPS)}/s`;
+      domainLiveDown.classList.toggle('is-active', downBPS > 0);
+      domainLiveDown.title = `下行 ${formatBytes(downBPS)}/s · 上行 ${formatBytes(upBPS)}/s`;
+    }
+    if (domainLiveWatching) {
+      domainLiveWatching.textContent = `${watching} 播放中`;
+      domainLiveWatching.classList.toggle('is-active', watching > 0);
+      domainLiveWatching.title = `${watching} 个播放会话 · ${activeReqs} 个活跃连接`;
+    }
+    if (domainLiveTotal) {
+      domainLiveTotal.textContent = formatBytes(downTotal + upTotal);
+      domainLiveTotal.title = `下行 ${formatBytes(downTotal)} · 上行 ${formatBytes(upTotal)}`;
+    }
+  }
+
+  async function measureDomainRTT(samples = 1) {
+    if (gatewayRole === 'controller' || pingInFlight || !domainLiveRTT) return;
+    pingInFlight = true;
+    if (domainLiveReping && samples > 1) {
+      domainLiveReping.disabled = true;
+      domainLiveReping.textContent = '测延迟…';
+    }
+    try {
+      const results = [];
+      for (let i = 0; i < samples; i++) {
+        const started = performance.now();
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const tid = ctrl ? window.setTimeout(() => ctrl.abort(), 5000) : 0;
+        let res;
+        try {
+          res = await fetch(`/_gateway/health?ping=${Date.now()}_${i}`, {
+            method: 'HEAD',
+            cache: 'no-store',
+            ...(ctrl ? { signal: ctrl.signal } : {})
+          });
+        } finally {
+          if (tid) window.clearTimeout(tid);
+        }
+        if (!res.ok) continue;
+        results.push(Math.max(1, Math.round(performance.now() - started)));
+      }
+      if (!results.length) {
+        domainLiveRTT.textContent = '超时';
+        domainLiveRTT.className = 'domain-live-val is-bad';
+        domainLiveRTT.title = '探测失败，请检查线路连通性';
+        return;
+      }
+      results.sort((a, b) => a - b);
+      const rtt = results[Math.floor(results.length / 2)];
+      lastPingAt = Date.now();
+      let tone = 'is-good';
+      let quality = '极佳 · 低延迟';
+      if (rtt >= 400) {
+        tone = 'is-bad';
+        quality = '偏高 · 建议切换节点';
+      } else if (rtt >= 200) {
+        tone = 'is-warn';
+        quality = '一般 · 波动可控';
+      } else if (rtt >= 80) {
+        tone = 'is-ok';
+        quality = '良好 · 连接稳定';
+      }
+      domainLiveRTT.textContent = `${rtt} ms`;
+      domainLiveRTT.className = `domain-live-val ${tone}`;
+      domainLiveRTT.title = samples > 1 ? `${quality}（${samples}次中位数）` : quality;
+    } catch {
+      if (domainLiveRTT) {
+        domainLiveRTT.textContent = '异常';
+        domainLiveRTT.className = 'domain-live-val is-bad';
+        domainLiveRTT.title = '探测失败';
+      }
+    } finally {
+      pingInFlight = false;
+      if (domainLiveReping) {
+        domainLiveReping.disabled = false;
+        domainLiveReping.textContent = '测延迟';
+      }
+    }
+  }
+
   function renderHealth(ok, version = '', role = '', onlineNodes = 0, nodeName = '', draining = false, geoBlocked = false, geoCountry = '', geoMessage = '') {
     if (role) gatewayRole = role;
     healthState = {
@@ -827,10 +954,15 @@
         payload.geo_country || '',
         payload.geo_message || ''
       );
+      renderDomainLive(payload.live || null, Boolean(payload.http3));
+      if (gatewayRole !== 'controller' && payload.live && !pingInFlight && Date.now() - lastPingAt >= 15_000) {
+        measureDomainRTT(1);
+      }
     } catch {
       if (seq !== refreshSeq) return;
       // Preserve last known gatewayRole on transient network failure so Agent never reveals admin links.
       renderHealth(false, '', gatewayRole, 0, '', false, false, '', '');
+      renderDomainLive(null, false);
     }
   }
 
@@ -977,6 +1109,10 @@
     });
   });
 
+  domainLiveReping?.addEventListener('click', () => {
+    measureDomainRTT(3);
+  });
+
   document.getElementById('current-year').textContent = String(new Date().getFullYear());
   syncDirectModeAvailability(false);
   updateEndpointPreview(false);
@@ -985,6 +1121,11 @@
   initInteractiveLight();
   refreshAll();
   healthTimer = window.setInterval(refreshAll, 30_000);
+  liveTimer = window.setInterval(() => {
+    if (gatewayRole !== 'controller' && !document.hidden) {
+      refreshHealth(refreshSeq);
+    }
+  }, 3_000);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') refreshAll();
   });

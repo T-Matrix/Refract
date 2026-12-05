@@ -1841,6 +1841,55 @@ dialog.modal::backdrop { background: var(--bg-backdrop); backdrop-filter: blur(3
   font-weight: 600;
 }
 
+.chip-toggle.compact {
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+
+.waf-province-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.waf-province-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.ban-scope-group {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.ban-scope-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  font-size: 12.5px;
+  font-weight: 560;
+  cursor: pointer;
+}
+
+.ban-scope-opt input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.watching-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .node-quota-cell {
   min-width: 120px;
   max-width: 162px;
@@ -2527,6 +2576,39 @@ dialog.modal::backdrop { background: var(--bg-backdrop); backdrop-filter: blur(3
 .domain-summary-sep {
   color: var(--text-faint);
   font-size: 11px;
+}
+
+/* Standard vs Universal Reverse Proxy Mode Selector */
+.mode-cards.compact.domain-proxy-mode-cards {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.domain-standard-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 13px 15px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--emerald-border);
+  background: var(--emerald-soft);
+}
+
+.domain-standard-panel .toggle-row {
+  background: var(--bg-surface);
+}
+
+.domain-upstream-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.domain-upstream-line .mono {
+  color: var(--text-primary);
+  word-break: break-all;
 }
 
 /* Domain Speed & Per-Machine Limit Rows inside Step 2 */
@@ -5072,4 +5154,109 @@ body.waf-palette-dragging * {
   .uptime-board { padding: 12px; }
   .uptime-grid { grid-template-columns: 1fr; }
   .uptime-inline-legend { display: none; }
+}
+
+/* ==================== MULTI-ACCOUNT AXISNOW & AUTO CF ZONES ==================== */
+.cf-zones-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.axisnow-accounts-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.axisnow-accounts-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.axisnow-accounts-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.axisnow-accounts-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  gap: 12px;
+}
+
+.axisnow-account-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  transition: border-color 140ms ease, opacity 140ms ease;
+}
+
+.axisnow-account-card.is-disabled {
+  opacity: 0.72;
+  background: var(--bg-subtle);
+}
+
+.axisnow-account-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.axisnow-account-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.axisnow-account-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.axisnow-account-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.axisnow-account-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.h3-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(14, 165, 233, 0.14);
+  color: #0284c7;
+  letter-spacing: 0.03em;
+}
+
+:root[data-theme="dark"] .h3-pill {
+  color: #38bdf8;
 }

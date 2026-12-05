@@ -450,6 +450,7 @@ func (s *telemetryStore) restoreSQLite(ctx context.Context, path string) error {
 		{"edge_nodes", true},
 		{"edge_domains", true},
 		{"waf_rules", true},
+		{"playback_user_bans", true},
 		{"smart_dns_profiles", true},
 		{"watch_history", true},
 	}
@@ -460,6 +461,9 @@ func (s *telemetryStore) restoreSQLite(ctx context.Context, path string) error {
 		}
 		if count == 0 {
 			if table.optional {
+				if _, delErr := tx.ExecContext(ctx, "DELETE FROM main."+table.name); delErr != nil {
+					return delErr
+				}
 				continue
 			}
 			return fmt.Errorf("backup is missing table %s", table.name)
@@ -500,14 +504,14 @@ func restoreEmbyHealthTables(ctx context.Context, tx *sql.Tx) error {
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM restored.sqlite_master WHERE type='table' AND name='emby_health_checks'`).Scan(&checkTable); err != nil {
 		return err
 	}
-	if serverTable == 0 {
-		return nil
-	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM main.emby_health_checks`); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM main.monitored_emby_servers`); err != nil {
 		return err
+	}
+	if serverTable == 0 {
+		return nil
 	}
 	var lineName, note, probePath, serverVersion, detectedName, retryCount, retryDelay int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM restored.pragma_table_info('monitored_emby_servers') WHERE name='line_name'`).Scan(&lineName); err != nil {

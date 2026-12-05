@@ -48,7 +48,7 @@ func servePublicFrontendPageWithRole(writer http.ResponseWriter, request *http.R
 		http.Error(writer, "public frontend unavailable", http.StatusInternalServerError)
 		return true
 	}
-	rendered := strings.Replace(string(data), ">v2.0.0-beta.1<", ">v"+normalizedVersion(Version)+"<", 1)
+	rendered := strings.Replace(string(data), ">v2.0.0<", ">v"+normalizedVersion(Version)+"<", 1)
 	if role != "" {
 		rendered = strings.Replace(rendered, "<body>", fmt.Sprintf(`<body data-role="%s">`, role), 1)
 	}

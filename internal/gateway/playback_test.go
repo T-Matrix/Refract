@@ -1151,3 +1151,609 @@ func TestNATCrossDeviceSessionsDoNotMerge(t *testing.T) {
 		t.Fatalf("expected 2 isolated NAT device sessions, got %d: %+v", len(snaps), snaps)
 	}
 }
+
+func TestPlaybackCrossSubdomainEmbyRedirectKeepsSingleSession(t *testing.T) {
+	tr := newPlaybackTracker()
+	conns := newConnectionTracker()
+	defer conns.Close()
+
+	originHost := "origin.stream-test.example:443"
+	cdnHost := "cdn.stream-test.example"
+
+	// 1. Authenticate user + populate Item & PlaybackInfo metadata on origin:443
+	tr.ObserveJSONResponse(playbackRequestMeta{
+		ClientIP:        "198.51.100.88",
+		DeviceID:        "DEV-1",
+		DeviceName:      "DesktopWin",
+		ClientName:      "RodelPlayer",
+		IngressDomainID: "dom_1",
+		UpstreamHost:    originHost,
+		Scheme:          "https",
+		Path:            "/emby/Users/AuthenticateByName",
+		TokenHash:       "tokhash-1",
+	}, map[string]any{
+		"AccessToken": "tok-1",
+		"User":        map[string]any{"Id": "user-1", "Name": "ViewerOne"},
+	})
+	tr.ObserveJSONResponse(playbackRequestMeta{
+		ClientIP:     "198.51.100.88",
+		DeviceID:     "DEV-1",
+		UpstreamHost: originHost,
+		Scheme:       "https",
+		Path:         "/emby/Users/user-1/Items/1245566",
+	}, map[string]any{
+		"Id":             "1245566",
+		"Name":           "Episode Title 26",
+		"Type":           "Episode",
+		"SeriesName":     "Example Series",
+		"ProductionYear": 2025,
+		"RunTimeTicks":   27000000000,
+	})
+	tr.ObserveJSONResponse(playbackRequestMeta{
+		ClientIP:     "198.51.100.88",
+		DeviceID:     "DEV-1",
+		UpstreamHost: originHost,
+		Scheme:       "https",
+		Path:         "/emby/Items/1245566/PlaybackInfo",
+	}, map[string]any{
+		"PlaySessionId": "ps-1245566",
+		"MediaSources": []any{
+			map[string]any{
+				"Id":        "ms-1245566",
+				"Name":      "Sample.4K.mkv",
+				"Container": "mkv",
+				"MediaStreams": []any{
+					map[string]any{"Type": "Video", "Width": json.Number("3840"), "Height": json.Number("2160"), "Codec": "h264"},
+				},
+			},
+		},
+	})
+
+	// 2. Origin returns 302 Location to a CDN host whose path also matches Emby /videos/{id}/...
+	destURL, _ := url.Parse("https://" + cdnHost + "/emby/videos/1245566/original.mp4?DeviceId=DEV-1&api_key=tok-1")
+	tr.ObserveStreamRedirect(playbackRequestMeta{
+		ClientIP:        "198.51.100.88",
+		DeviceID:        "DEV-1",
+		DeviceName:      "DesktopWin",
+		ClientName:      "RodelPlayer",
+		IngressDomainID: "dom_1",
+		UpstreamHost:    originHost,
+		Scheme:          "https",
+		Path:            "/emby/videos/1245566/original.mp4",
+		Token:           "tok-1",
+		TokenHash:       "tokhash-1",
+		UserID:          "user-1",
+	}, destURL)
+
+	// 3. Player follows redirect to cdnHost from a different egress IP, with empty ClientName/DeviceName headers
+	canceled := false
+	flow := conns.StartForIdentity(func() { canceled = true }, "198.51.100.99", http.MethodGet, cdnHost, cdnHost, "/emby/videos/1245566/original.mp4", "stream", "Mozilla/5.0", "DEV-1", "")
+	gotID, needLookup, blocked := tr.ObserveStreamStart(playbackRequestMeta{
+		ClientIP:      "198.51.100.99",
+		DeviceID:      "DEV-1",
+		UpstreamHost:  cdnHost,
+		Scheme:        "https",
+		Path:          "/emby/videos/1245566/original.mp4",
+		RawQuery:      "DeviceId=DEV-1&api_key=tok-1",
+		DialAddresses: []string{"203.0.113.5:443"},
+		Flow:          flow,
+	})
+	if blocked || needLookup || gotID != "1245566" {
+		t.Fatalf("unexpected ObserveStreamStart result: id=%q needLookup=%v blocked=%v", gotID, needLookup, blocked)
+	}
+	flow.AddDownload(17340058)
+
+	snaps := tr.Snapshot()
+	if len(snaps) != 1 {
+		t.Fatalf("expected 1 unified session, got %d: %+v", len(snaps), snaps)
+	}
+	s := snaps[0]
+	if s.UpstreamHost != originHost || s.UserName != "ViewerOne" || s.ClientName != "RodelPlayer" || s.DeviceName != "DesktopWin" {
+		t.Fatalf("expected attribution to origin with full identity, got %+v", s)
+	}
+	if s.Title != "Episode Title 26" || s.VideoQuality != "4K H264" || s.BytesOut != 17340058 {
+		t.Fatalf("expected full metadata and 17340058 bytes, got %+v", s)
+	}
+	if cnt := tr.ActiveCountForDomain("dom_1"); cnt != 1 {
+		t.Fatalf("expected ActiveCountForDomain(dom_1)=1, got %d", cnt)
+	}
+
+	// 4. TerminateSession cancels the CDN flow and blocks both cdnHost and cdnHost:443 reconnects
+	nCanceled, _, _, _ := tr.TerminateSession(s.SessionKey, 30*time.Second)
+	if nCanceled != 1 || !canceled {
+		t.Fatalf("expected TerminateSession to cancel CDN flow (n=%d canceled=%v)", nCanceled, canceled)
+	}
+	for _, h := range []string{cdnHost, cdnHost + ":443"} {
+		if !tr.IsRequestBlocked("198.51.100.99", h, "/emby/videos/1245566/original.mp4", "DeviceId=DEV-1&api_key=tok-1", "DEV-1", "", time.Now()) {
+			t.Fatalf("expected redirected CDN path on %q to be blocked after termination", h)
+		}
+	}
+}
+
+func TestPlaybackNATRedirectDoesNotBleedIdentityAcrossDevices(t *testing.T) {
+	tr := newPlaybackTracker()
+	conns := newConnectionTracker()
+	defer conns.Close()
+
+	originHost := "origin.stream-test.example:443"
+	cdnHost := "cdn.stream-test.example"
+	sharedNATIP := "203.0.113.99"
+
+	tr.ObserveJSONResponse(playbackRequestMeta{
+		ClientIP: sharedNATIP, DeviceID: "DEV-A", UpstreamHost: originHost, Scheme: "https",
+		Path: "/emby/Users/AuthenticateByName", TokenHash: "th-a",
+	}, map[string]any{"AccessToken": "t-a", "User": map[string]any{"Id": "u-a", "Name": "Alice"}})
+	tr.ObserveJSONResponse(playbackRequestMeta{
+		ClientIP: sharedNATIP, DeviceID: "DEV-B", UpstreamHost: originHost, Scheme: "https",
+		Path: "/emby/Users/AuthenticateByName", TokenHash: "th-b",
+	}, map[string]any{"AccessToken": "t-b", "User": map[string]any{"Id": "u-b", "Name": "Bob"}})
+
+	dest, _ := url.Parse("https://" + cdnHost + "/emby/videos/1245566/original.mp4?token=shared")
+	tr.ObserveStreamRedirect(playbackRequestMeta{
+		ClientIP: sharedNATIP, DeviceID: "DEV-A", DeviceName: "Mac-A", ClientName: "Infuse",
+		UpstreamHost: originHost, Scheme: "https", Path: "/emby/videos/1245566/original.mp4",
+		UserID: "u-a", TokenHash: "th-a",
+	}, dest)
+	tr.ObserveStreamRedirect(playbackRequestMeta{
+		ClientIP: sharedNATIP, DeviceID: "DEV-B", DeviceName: "Win-B", ClientName: "RodelPlayer",
+		UpstreamHost: originHost, Scheme: "https", Path: "/emby/videos/1245566/original.mp4",
+		UserID: "u-b", TokenHash: "th-b",
+	}, dest)
+
+	fA := conns.StartForIdentity(func() {}, sharedNATIP, http.MethodGet, cdnHost, cdnHost, "/emby/videos/1245566/original.mp4", "stream", "", "DEV-A", "")
+	fB := conns.StartForIdentity(func() {}, sharedNATIP, http.MethodGet, cdnHost, cdnHost, "/emby/videos/1245566/original.mp4", "stream", "", "DEV-B", "")
+	tr.ObserveStreamStart(playbackRequestMeta{
+		ClientIP: sharedNATIP, DeviceID: "DEV-A", UpstreamHost: cdnHost, Scheme: "https",
+		Path: "/emby/videos/1245566/original.mp4", RawQuery: "token=shared", Flow: fA,
+	})
+	tr.ObserveStreamStart(playbackRequestMeta{
+		ClientIP: sharedNATIP, DeviceID: "DEV-B", UpstreamHost: cdnHost, Scheme: "https",
+		Path: "/emby/videos/1245566/original.mp4", RawQuery: "token=shared", Flow: fB,
+	})
+
+	// Path-key fallback with DEV-A and a modified query must still stay on DEV-A / Alice even though DEV-B overwrote the IP path key.
+	fA2 := conns.StartForIdentity(func() {}, sharedNATIP, http.MethodGet, cdnHost, cdnHost, "/emby/videos/1245566/original.mp4", "stream", "", "DEV-A", "")
+	tr.ObserveStreamStart(playbackRequestMeta{
+		ClientIP: sharedNATIP, DeviceID: "DEV-A", UpstreamHost: cdnHost, Scheme: "https",
+		Path: "/emby/videos/1245566/original.mp4", RawQuery: "token=rotated", Flow: fA2,
+	})
+
+	snaps := tr.Snapshot()
+	if len(snaps) != 2 {
+		t.Fatalf("expected 2 isolated device sessions under NAT IP, got %d: %+v", len(snaps), snaps)
+	}
+	byDev := map[string]playbackSessionSnapshot{}
+	for _, s := range snaps {
+		byDev[s.DeviceID] = s
+	}
+	if byDev["DEV-A"].UserName != "Alice" || byDev["DEV-A"].ClientName != "Infuse" || byDev["DEV-A"].ActiveStreams != 2 {
+		t.Fatalf("unexpected DEV-A session: %+v", byDev["DEV-A"])
+	}
+	if byDev["DEV-B"].UserName != "Bob" || byDev["DEV-B"].ClientName != "RodelPlayer" || byDev["DEV-B"].ActiveStreams != 1 {
+		t.Fatalf("unexpected DEV-B session: %+v", byDev["DEV-B"])
+	}
+}
+
+func TestPlaybackCrossSubdomainFallbackWithoutRedirectAndHistoryMerge(t *testing.T) {
+	// Order 1: origin Playing report active first -> sibling CDN stream arrives without redirect cache.
+	tr1 := newPlaybackTracker()
+	conns1 := newConnectionTracker()
+	defer conns1.Close()
+
+	originHost := "origin.stream-test.example:443"
+	cdnHost := "cdn.stream-test.example"
+	tr1.ObservePlayingReport(playbackRequestMeta{
+		ClientIP: "198.51.100.10", DeviceID: "DEV-FB", DeviceName: "Desktop", ClientName: "RodelPlayer",
+		UpstreamHost: originHost, Scheme: "https", Path: "/emby/Sessions/Playing",
+	}, []byte(`{"ItemId":"1245566","PlaySessionId":"ps-fb","PositionTicks":10000000,"Item":{"Id":"1245566","Name":"Ep26","Type":"Episode","SeriesName":"TestShow"}}`))
+
+	f1 := conns1.StartForIdentity(func() {}, "198.51.100.10", http.MethodGet, cdnHost, cdnHost, "/emby/videos/1245566/original.mp4", "stream", "Mozilla/5.0", "DEV-FB", "")
+	_, needLookup, _ := tr1.ObserveStreamStart(playbackRequestMeta{
+		ClientIP: "198.51.100.10", DeviceID: "DEV-FB", UpstreamHost: cdnHost, Scheme: "https",
+		Path: "/emby/videos/1245566/original.mp4", DialAddresses: []string{"203.0.113.5:443"}, Flow: f1,
+	})
+	if needLookup {
+		t.Fatalf("expected cross-host fallback not to trigger async lookup against CDN host")
+	}
+	f1.AddDownload(8192)
+	if snaps := tr1.Snapshot(); len(snaps) != 1 || normalizePlaybackHost("", snaps[0].UpstreamHost) != "origin.stream-test.example" || snaps[0].BytesOut != 8192 {
+		t.Fatalf("Order 1 expected 1 merged origin session with 8192 bytes, got %+v", snaps)
+	}
+
+	// Order 2: sibling CDN stream arrives first (creates 媒体 #1245566) -> origin Playing report merges & Stopped cancels it.
+	tr2 := newPlaybackTracker()
+	conns2 := newConnectionTracker()
+	defer conns2.Close()
+
+	canceled2 := false
+	f2 := conns2.StartForIdentity(func() { canceled2 = true }, "198.51.100.11", http.MethodGet, cdnHost, cdnHost, "/emby/videos/1245566/original.mp4", "stream", "Mozilla/5.0", "DEV-FB2", "")
+	tr2.ObserveStreamStart(playbackRequestMeta{
+		ClientIP: "198.51.100.11", DeviceID: "DEV-FB2", UpstreamHost: cdnHost, Scheme: "https",
+		Path: "/emby/videos/1245566/original.mp4", Flow: f2,
+	})
+	f2.AddDownload(16384)
+	tr2.ObservePlayingReport(playbackRequestMeta{
+		ClientIP: "198.51.100.11", DeviceID: "DEV-FB2", DeviceName: "Desktop", ClientName: "RodelPlayer",
+		UpstreamHost: originHost, Scheme: "https", Path: "/emby/Sessions/Playing",
+	}, []byte(`{"ItemId":"1245566","PlaySessionId":"ps-fb2","PositionTicks":10000000,"Item":{"Id":"1245566","Name":"Ep26","Type":"Episode","SeriesName":"TestShow"}}`))
+	if snaps := tr2.Snapshot(); len(snaps) != 1 || snaps[0].Title != "Ep26" || snaps[0].BytesOut != 16384 || snaps[0].ActiveStreams != 1 {
+		t.Fatalf("Order 2 expected 1 merged origin session with 16384 bytes and flow, got %+v", snaps)
+	}
+	tr2.ObservePlayingReport(playbackRequestMeta{
+		ClientIP: "198.51.100.11", DeviceID: "DEV-FB2", ClientName: "RodelPlayer",
+		UpstreamHost: originHost, Scheme: "https", Path: "/emby/Sessions/Playing/Stopped",
+	}, []byte(`{"ItemId":"1245566","PlaySessionId":"ps-fb2"}`))
+	if !canceled2 {
+		t.Fatalf("expected Stopped report to cancel cross-host stream flow")
+	}
+
+	// UpsertWatchHistory merges sibling placeholder twin while keeping distinct public-suffix hosts separate.
+	store, err := openTelemetryStore(":memory:", "admin", "hash")
+	if err != nil {
+		t.Fatalf("openTelemetryStore: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Now().Unix()
+	_ = store.UpsertWatchHistory(context.Background(), []playbackSessionSnapshot{
+		{
+			SessionKey: "nd_1|dev|DEV-FB|cdn.stream-test.example|1245566",
+			NodeID:     "nd_1", ClientIP: "198.51.100.10", UpstreamHost: "cdn.stream-test.example",
+			ItemID: "1245566", Title: "媒体 #1245566", BytesOut: 17340058, StartedAt: now - 10, LastSeenAt: now - 2,
+		},
+		{
+			SessionKey: "nd_1|dev|DEV-OTHER|emby2.eu.org|1245566",
+			NodeID:     "nd_1", ClientIP: "198.51.100.10", UpstreamHost: "emby2.eu.org",
+			ItemID: "1245566", Title: "媒体 #1245566", BytesOut: 9999, StartedAt: now - 10, LastSeenAt: now - 2,
+		},
+	})
+	_ = store.UpsertWatchHistory(context.Background(), []playbackSessionSnapshot{
+		{
+			SessionKey: "nd_1|dev|DEV-FB|origin.stream-test.example:443|1245566",
+			NodeID:     "nd_1", ClientIP: "198.51.100.10", ClientName: "RodelPlayer", UpstreamHost: "origin.stream-test.example:443",
+			ItemID: "1245566", MediaType: "Episode", SeriesName: "TestShow", Title: "Ep26",
+			BytesOut: 552, StartedAt: now - 8, LastSeenAt: now,
+		},
+		{
+			SessionKey: "nd_1|dev|DEV-OTHER|emby1.eu.org|1245566",
+			NodeID:     "nd_1", ClientIP: "198.51.100.10", ClientName: "RodelPlayer", UpstreamHost: "emby1.eu.org",
+			ItemID: "1245566", MediaType: "Episode", SeriesName: "OtherShow", Title: "OtherEp",
+			BytesOut: 100, StartedAt: now - 8, LastSeenAt: now,
+		},
+	})
+
+	hist, _, err := store.ListWatchHistory(context.Background(), "nd_1", 20)
+	if err != nil {
+		t.Fatalf("ListWatchHistory: %v", err)
+	}
+	if len(hist) != 3 {
+		t.Fatalf("expected 3 rows (merged stream-test.example + 2 separate eu.org rows), got %d: %+v", len(hist), hist)
+	}
+	for _, h := range hist {
+		if h.UpstreamHost == "cdn.stream-test.example" {
+			t.Fatalf("expected cdn.stream-test.example placeholder row to be merged and deleted, got %+v", h)
+		}
+		if h.UpstreamHost == "origin.stream-test.example:443" && (h.BytesOut != 17340058 || h.StartedAt != now-10) {
+			t.Fatalf("expected merged origin row with 17340058 bytes and earlier started_at, got %+v", h)
+		}
+		if h.UpstreamHost == "emby1.eu.org" && h.BytesOut != 100 {
+			t.Fatalf("expected emby1.eu.org NOT to merge emby2.eu.org bytes, got %+v", h)
+		}
+	}
+}
+
+func TestPlaybackUserBanEnforcementAndClusterSync(t *testing.T) {
+	streamStarted := make(chan struct{}, 2)
+	streamCanceled := make(chan struct{}, 2)
+
+	embyA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/Users/AuthenticateByName"):
+			bodyBytes, _ := io.ReadAll(r.Body)
+			uname := extractEmbyAuthenticateUsername(bodyBytes)
+			uid := "uid-" + strings.ToLower(uname)
+			tok := "tok-" + strings.ToLower(uname)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"AccessToken":"` + tok + `","User":{"Id":"` + uid + `","Name":"` + uname + `"}}`))
+		case strings.Contains(r.URL.Path, "/Videos/888/stream"):
+			w.Header().Set("Content-Type", "video/mp4")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(bytes.Repeat([]byte("V"), 16*1024))
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case streamStarted <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+			select {
+			case streamCanceled <- struct{}{}:
+			default:
+			}
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ServerName":"EmbyA","Items":[]}`))
+		}
+	}))
+	defer embyA.Close()
+
+	embyB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ServerName":"EmbyB"}`))
+	}))
+	defer embyB.Close()
+
+	embyAURL, _ := url.Parse(embyA.URL)
+
+	ctrlSrv, adminClient := newTestClusterController(t, RoleController)
+	rtReq := mustAdminJSONRequest(t, http.MethodPut, ctrlSrv.URL+"/_admin/api/runtime-config", map[string]any{
+		"allow_unsigned_targets":          true,
+		"pass_client_ip":                  false,
+		"disable_cache":                   true,
+		"rewrite_max_bytes":               1 << 20,
+		"dns_cache_ttl_seconds":           30,
+		"dial_timeout_seconds":            5,
+		"response_header_timeout_seconds": 30,
+		"max_concurrent_requests":         64,
+		"max_concurrent_per_ip":           32,
+		"upstream_ip_mode":                "auto",
+	})
+	rtRes, err := adminClient.Do(rtReq)
+	if err != nil || rtRes.StatusCode != http.StatusOK {
+		t.Fatalf("runtime setup failed: %v %v", err, rtRes)
+	}
+	rtRes.Body.Close()
+
+	nReq := mustAdminJSONRequest(t, http.MethodPost, ctrlSrv.URL+"/_admin/api/nodes", map[string]any{
+		"name": "Ban-Edge", "group_name": "测试", "region": "HK", "public_url": "https://ban.edge.test",
+	})
+	nRes, _ := adminClient.Do(nReq)
+	var nodeOut struct {
+		Node   edgeNodeView `json:"node"`
+		Deploy struct {
+			EnrollToken string `json:"enroll_token"`
+		} `json:"deploy"`
+	}
+	_ = json.NewDecoder(nRes.Body).Decode(&nodeOut)
+	nRes.Body.Close()
+
+	agentCfg := testConfig()
+	agentCfg.Role = RoleAgent
+	agentCfg.AdminEnabled = false
+	agentCfg.AllowPrivateTargets = true
+	agentCfg.AgentControllerURL = ctrlSrv.URL
+	agentCfg.AgentEnrollToken = nodeOut.Deploy.EnrollToken
+	agentCfg.AgentStatePath = filepath.Join(t.TempDir(), "ban-agent.json")
+	agent := New(agentCfg)
+	agent.agent.skipIPDetect.Store(true)
+	t.Cleanup(agent.Close)
+
+	if err := agent.agent.syncConfig(context.Background()); err != nil {
+		t.Fatalf("agent syncConfig failed: %v", err)
+	}
+	agentSrv := httptest.NewServer(agent)
+	defer agentSrv.Close()
+
+	// 1. Bob authenticates and starts streaming on embyA
+	authBobReq, _ := http.NewRequest(http.MethodPost, agentSrv.URL+"/"+embyA.URL+"/emby/Users/AuthenticateByName", strings.NewReader(`{"Username":"Bob"}`))
+	authBobReq.Header.Set("X-Emby-Authorization", `MediaBrowser Client="SenPlayer", Device="Desk", DeviceId="DEV-SHARED", Version="5.0"`)
+	authBobReq.Header.Set("Content-Type", "application/json")
+	authBobResp, err := http.DefaultClient.Do(authBobReq)
+	if err != nil || authBobResp.StatusCode != http.StatusOK {
+		t.Fatalf("Bob auth failed: %v %v", err, authBobResp)
+	}
+	authBobResp.Body.Close()
+
+	// Also authenticate Alice on same DeviceID to ensure banning Bob won't break Alice
+	authAliceReq, _ := http.NewRequest(http.MethodPost, agentSrv.URL+"/"+embyA.URL+"/emby/Users/AuthenticateByName", strings.NewReader(`{"Username":"Alice"}`))
+	authAliceReq.Header.Set("X-Emby-Authorization", `MediaBrowser Client="SenPlayer", Device="Desk", DeviceId="DEV-SHARED", Version="5.0"`)
+	authAliceReq.Header.Set("Content-Type", "application/json")
+	authAliceResp, err := http.DefaultClient.Do(authAliceReq)
+	if err != nil || authAliceResp.StatusCode != http.StatusOK {
+		t.Fatalf("Alice auth failed: %v %v", err, authAliceResp)
+	}
+	authAliceResp.Body.Close()
+
+	var streamWG sync.WaitGroup
+	streamWG.Add(1)
+	go func() {
+		defer streamWG.Done()
+		sReq, _ := http.NewRequest(http.MethodGet, agentSrv.URL+"/"+embyA.URL+"/emby/Videos/888/stream.mp4?api_key=tok-bob", nil)
+		sReq.Header.Set("X-Emby-Authorization", `MediaBrowser Client="SenPlayer", Device="Desk", DeviceId="DEV-SHARED", Token="tok-bob"`)
+		resp, err := http.DefaultClient.Do(sReq)
+		if err == nil && resp != nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}()
+	select {
+	case <-streamStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Bob stream to start")
+	}
+	if err := agent.agent.sendHeartbeat(context.Background()); err != nil {
+		t.Fatalf("heartbeat failed: %v", err)
+	}
+
+	// 2. Ban Bob ONLY on embyA via Controller API
+	banReq := mustAdminJSONRequest(t, http.MethodPost, ctrlSrv.URL+"/_admin/api/playbacks/bans", map[string]any{
+		"user_name":     "Bob",
+		"upstream_host": embyAURL.Host,
+		"reason":        "test ban",
+	})
+	banRes, err := adminClient.Do(banReq)
+	if err != nil || banRes.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /_admin/api/playbacks/bans failed: %v %v", err, banRes)
+	}
+	var banOut struct {
+		Ban        playbackUserBanRecord `json:"ban"`
+		Terminated int                   `json:"terminated"`
+	}
+	_ = json.NewDecoder(banRes.Body).Decode(&banOut)
+	banRes.Body.Close()
+	if banOut.Terminated < 1 || banOut.Ban.ID == "" {
+		t.Fatalf("expected active stream terminated and ban created, got %+v", banOut)
+	}
+
+	// Active stream must cancel
+	select {
+	case <-streamCanceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected Bob's active stream to be canceled on ban")
+	}
+	streamWG.Wait()
+
+	// Sync agent explicitly to guarantee deterministic delivery of PlaybackUserBans
+	if err := agent.agent.syncConfig(context.Background()); err != nil {
+		t.Fatalf("agent resync after ban failed: %v", err)
+	}
+
+	// 3. Re-login as Bob on embyA from a fresh DeviceID -> 403
+	loginBanReq, _ := http.NewRequest(http.MethodPost, agentSrv.URL+"/"+embyA.URL+"/emby/Users/AuthenticateByName", strings.NewReader(`{"Username":"Bob"}`))
+	loginBanReq.Header.Set("X-Emby-Authorization", `MediaBrowser Client="Infuse", Device="Phone", DeviceId="DEV-FRESH"`)
+	loginBanReq.Header.Set("Content-Type", "application/json")
+	loginBanRes, err := http.DefaultClient.Do(loginBanReq)
+	if err != nil {
+		t.Fatalf("loginBanReq err: %v", err)
+	}
+	loginBanRes.Body.Close()
+	if loginBanRes.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for banned Bob AuthenticateByName on embyA, got %d", loginBanRes.StatusCode)
+	}
+
+	// 4. Bob streaming / API using existing token on embyA -> 403
+	tokenBanReq, _ := http.NewRequest(http.MethodGet, agentSrv.URL+"/"+embyA.URL+"/emby/Videos/888/stream.mp4?api_key=tok-bob", nil)
+	tokenBanRes, err := http.DefaultClient.Do(tokenBanReq)
+	if err != nil {
+		t.Fatalf("tokenBanReq err: %v", err)
+	}
+	tokenBanRes.Body.Close()
+	if tokenBanRes.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for banned Bob token on embyA, got %d", tokenBanRes.StatusCode)
+	}
+
+	// 5. Same DeviceID using Alice's token on embyA -> 200 OK (no false collateral block)
+	aliceOkReq, _ := http.NewRequest(http.MethodGet, agentSrv.URL+"/"+embyA.URL+"/emby/System/Info", nil)
+	aliceOkReq.Header.Set("X-Emby-Authorization", `MediaBrowser Client="SenPlayer", Device="Desk", DeviceId="DEV-SHARED", Token="tok-alice"`)
+	aliceOkRes, err := http.DefaultClient.Do(aliceOkReq)
+	if err != nil {
+		t.Fatalf("aliceOkReq err: %v", err)
+	}
+	aliceOkRes.Body.Close()
+	if aliceOkRes.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for Alice on shared device, got %d", aliceOkRes.StatusCode)
+	}
+
+	// 6. Bob on embyB (different upstream host) -> 200 OK (upstream isolation)
+	bobBReq, _ := http.NewRequest(http.MethodPost, agentSrv.URL+"/"+embyB.URL+"/emby/Users/AuthenticateByName", strings.NewReader(`{"Username":"Bob"}`))
+	bobBReq.Header.Set("Content-Type", "application/json")
+	bobBRes, err := http.DefaultClient.Do(bobBReq)
+	if err != nil {
+		t.Fatalf("bobBReq err: %v", err)
+	}
+	bobBRes.Body.Close()
+	if bobBRes.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for Bob on unbanned embyB, got %d", bobBRes.StatusCode)
+	}
+
+	// 7. Unban via DELETE /_admin/api/playbacks/bans/{id} -> Bob allowed on embyA again
+	delReq, _ := http.NewRequest(http.MethodDelete, ctrlSrv.URL+"/_admin/api/playbacks/bans/"+banOut.Ban.ID, nil)
+	delReq.Header.Set("Origin", ctrlSrv.URL)
+	delRes, err := adminClient.Do(delReq)
+	if err != nil || delRes.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE ban failed: %v %v", err, delRes)
+	}
+	delRes.Body.Close()
+	if err := agent.agent.syncConfig(context.Background()); err != nil {
+		t.Fatalf("agent resync after unban failed: %v", err)
+	}
+	unbanReq, _ := http.NewRequest(http.MethodPost, agentSrv.URL+"/"+embyA.URL+"/emby/Users/AuthenticateByName", strings.NewReader(`{"Username":"Bob"}`))
+	unbanReq.Header.Set("Content-Type", "application/json")
+	unbanRes, err := http.DefaultClient.Do(unbanReq)
+	if err != nil {
+		t.Fatalf("unbanReq err: %v", err)
+	}
+	unbanRes.Body.Close()
+	if unbanRes.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 after unban, got %d", unbanRes.StatusCode)
+	}
+}
+
+func TestPlaybackBanAuditSecurityInvariants(t *testing.T) {
+	t.Parallel()
+
+	// 1. matchesIdentity blocks userID/tokenHash even when a different username is claimed,
+	// while never banning an unbanned user purely via a shared DeviceId.
+	compiled := compilePlaybackUserBans([]playbackUserBanRecord{{
+		ID:           "ban-alice",
+		UserName:     "Alice",
+		UpstreamHost: "emby.example.test",
+		UserIDs:      []string{"uid-alice"},
+		TokenHashes:  []string{"tokhash-alice"},
+		DeviceIDs:    []string{"dev-shared"},
+	}})
+	if len(compiled) != 1 {
+		t.Fatalf("expected 1 compiled ban, got %d", len(compiled))
+	}
+	cb := compiled[0]
+	if !cb.matchesIdentity("emby.example.test", "SpoofedName", "uid-alice", "", "") {
+		t.Fatal("expected userID match even when different username provided")
+	}
+	if !cb.matchesIdentity("emby.example.test", "SpoofedName", "", "tokhash-alice", "") {
+		t.Fatal("expected tokenHash match even when different username provided")
+	}
+	if cb.matchesIdentity("emby.example.test", "Bob", "uid-bob", "tokhash-bob", "dev-shared") {
+		t.Fatal("different known user sharing only deviceID must NOT be banned")
+	}
+
+	// 2. Admin token inspecting another banned user's profile (/Users/{id}) must NOT poison
+	// the admin's own token binding or trigger a false self-ban.
+	tracker := newPlaybackTracker()
+	tracker.SetUserBans([]playbackUserBanRecord{{
+		ID:           "ban-bad",
+		UserName:     "BadUser",
+		UpstreamHost: "emby.example.test",
+		UserIDs:      []string{"uid-bad"},
+	}})
+
+	// Step A: Admin authenticates and binds token hash "admin-tok" to "AdminUser".
+	adminAuthMeta := playbackRequestMeta{
+		UpstreamHost: "emby.example.test",
+		Path:         "/emby/Users/AuthenticateByName",
+		TokenHash:    "admin-tok",
+		DeviceID:     "dev-admin",
+	}
+	if tracker.ObserveJSONResponse(adminAuthMeta, map[string]any{
+		"User": map[string]any{"Id": "uid-admin", "Name": "AdminUser"},
+	}) {
+		t.Fatal("AdminUser authentication must not be flagged as banned")
+	}
+
+	// Step B: Admin inspects BadUser's profile in Emby Dashboard.
+	adminInspectMeta := playbackRequestMeta{
+		UpstreamHost: "emby.example.test",
+		Path:         "/emby/Users/uid-bad",
+		TokenHash:    "admin-tok",
+		DeviceID:     "dev-admin",
+	}
+	if tracker.ObserveJSONResponse(adminInspectMeta, map[string]any{
+		"Id":          "uid-bad",
+		"Name":        "BadUser",
+		"HasPassword": true,
+		"Policy":      map[string]any{"IsAdministrator": false},
+	}) {
+		t.Fatal("admin inspecting another user's profile must not self-ban admin session")
+	}
+
+	// Step C: Subsequent request by admin with same token/device must still be allowed.
+	banned, _ := tracker.CheckRequestUserBan(playbackRequestMeta{
+		UpstreamHost: "emby.example.test",
+		Path:         "/emby/Items",
+		TokenHash:    "admin-tok",
+		DeviceID:     "dev-admin",
+	}, "")
+	if banned {
+		t.Fatal("admin token must not be poisoned by viewing a banned user's profile")
+	}
+}

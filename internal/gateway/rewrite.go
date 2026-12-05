@@ -10,7 +10,9 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 )
 
 var hlsURIAttribute = regexp.MustCompile(`(?i)(URI=)("[^"]*"|[^,\r\n]*)`)
@@ -31,6 +33,62 @@ func (g *Gateway) modifyResponse(response *http.Response) error {
 		g.playback.ObserveStreamResponseHeaders(info.PlaybackMeta, response.Header)
 	}
 	if !responseHasBody(response.StatusCode, response.Request.Method) {
+		return nil
+	}
+	if info.ImageCacheKey != "" && g.imageCache != nil && g.imageCache.Enabled() &&
+		response.StatusCode == http.StatusOK &&
+		(response.ContentLength < 0 || response.ContentLength <= maxImageCacheEntryBytes) &&
+		strings.TrimSpace(response.Header.Get("Content-Encoding")) == "" &&
+		!headerContainsToken(response.Header.Values("Cache-Control"), "private") &&
+		!headerContainsToken(response.Header.Values("Cache-Control"), "no-store") &&
+		isCacheableImageContentType(response.Header.Get("Content-Type")) &&
+		response.Body != nil {
+		semAcquired := false
+		if g.rewriteSem != nil {
+			select {
+			case g.rewriteSem <- struct{}{}:
+				semAcquired = true
+				defer func() { <-g.rewriteSem }()
+			default:
+				return nil
+			}
+		}
+		_ = semAcquired
+		imgBody, imgTooLarge, imgErr := readLimitedBody(response.Body, maxImageCacheEntryBytes)
+		if imgErr != nil {
+			return imgErr
+		}
+		if imgTooLarge {
+			response.Body = &combinedReadCloser{
+				Reader: io.MultiReader(bytes.NewReader(imgBody), response.Body),
+				Closer: response.Body,
+			}
+			return nil
+		}
+		_ = response.Body.Close()
+		response.Body = io.NopCloser(bytes.NewReader(imgBody))
+		response.ContentLength = int64(len(imgBody))
+		response.Header.Set("Content-Length", strconv.Itoa(len(imgBody)))
+		if imgETag, modTime, ok := g.imageCache.Put(info.ImageCacheKey, response.Header.Get("Content-Type"), imgBody, time.Now()); ok {
+			ttl := info.ImageCacheTTL
+			if ttl <= 0 {
+				ttl = g.imageCache.TTL()
+			}
+			response.Header.Set("X-Refract-Cache", "MISS")
+			if imgETag != "" {
+				response.Header.Set("ETag", imgETag)
+			}
+			if !modTime.IsZero() {
+				response.Header.Set("Last-Modified", modTime.UTC().Format(http.TimeFormat))
+			}
+			response.Header.Set("Cache-Control", "public, max-age="+strconv.Itoa(max(60, int(ttl/time.Second))))
+			response.Header.Del("Set-Cookie")
+			response.Header.Del("Pragma")
+			response.Header.Del("Expires")
+			if !headerContainsToken(response.Header.Values("Vary"), "accept") {
+				response.Header.Add("Vary", "Accept")
+			}
+		}
 		return nil
 	}
 	if strings.TrimSpace(response.Header.Get("Content-Encoding")) != "" {
@@ -67,11 +125,32 @@ func (g *Gateway) modifyResponse(response *http.Response) error {
 	_ = response.Body.Close()
 
 	var rewritten []byte
+	var userBanned bool
 	switch kind {
 	case "json":
-		rewritten, err = g.rewriteJSON(body, info)
+		rewritten, userBanned, err = g.rewriteJSON(body, info)
 	case "hls":
 		rewritten = []byte(g.rewriteHLS(string(body), info))
+	}
+	if userBanned {
+		g.blocked.Add(1)
+		errBody := []byte(`{"error":"user is banned by administrator"}`)
+		response.StatusCode = http.StatusForbidden
+		response.Status = "403 Forbidden"
+		response.Header.Set("Content-Type", "application/json; charset=utf-8")
+		response.Header.Set("Cache-Control", "no-store")
+		response.Header.Set("Content-Length", fmt.Sprintf("%d", len(errBody)))
+		response.Header.Del("Set-Cookie")
+		response.Header.Del("X-Emby-Auth-Token")
+		response.Header.Del("X-MediaBrowser-Auth-Token")
+		response.Header.Del("Location")
+		response.Header.Del("Content-Location")
+		response.Header.Del("Refresh")
+		response.Header.Del("Content-Encoding")
+		response.Header.Del("ETag")
+		response.ContentLength = int64(len(errBody))
+		response.Body = io.NopCloser(bytes.NewReader(errBody))
+		return nil
 	}
 	if err != nil {
 		response.Body = io.NopCloser(bytes.NewReader(body))
@@ -108,6 +187,7 @@ func (g *Gateway) rewriteResponseHeaders(response *http.Response, info *targetIn
 	headers := response.Header
 	headers.Del("Server")
 	headers.Del("X-Powered-By")
+	headers.Del("Alt-Svc")
 	headers.Set("X-Content-Type-Options", "nosniff")
 	if g.cfg.AdminEnabled && info != nil && info.Dynamic && isActiveDocumentContentType(headers.Get("Content-Type")) {
 		// Prevent active content proxied from dynamic/arbitrary third-party origins from
@@ -118,10 +198,26 @@ func (g *Gateway) rewriteResponseHeaders(response *http.Response, info *targetIn
 	if info != nil && info.DisableCache != nil {
 		disableCache = *info.DisableCache
 	}
-	if disableCache {
+	cacheableImgResp := info != nil && info.ImageCacheKey != "" && g.imageCache != nil && g.imageCache.Enabled() &&
+		(response.StatusCode == http.StatusNotModified ||
+			(response.StatusCode == http.StatusOK &&
+				strings.TrimSpace(headers.Get("Content-Encoding")) == "" &&
+				!headerContainsToken(headers.Values("Cache-Control"), "private") &&
+				!headerContainsToken(headers.Values("Cache-Control"), "no-store") &&
+				isCacheableImageContentType(headers.Get("Content-Type"))))
+	if cacheableImgResp {
+		ttl := info.ImageCacheTTL
+		if ttl <= 0 {
+			ttl = g.imageCache.TTL()
+		}
+		headers.Set("Cache-Control", "public, max-age="+strconv.Itoa(max(60, int(ttl/time.Second))))
+		headers.Del("Set-Cookie")
+		headers.Del("Pragma")
+		headers.Del("Expires")
+	} else if disableCache {
 		headers.Set("Cache-Control", "no-store")
 	}
-	headers.Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, Location, Content-Location, X-Emby-Auth-Token, X-MediaBrowser-Auth-Token")
+	headers.Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, Location, Content-Location, ETag, Last-Modified, X-Refract-Cache, X-Emby-Auth-Token, X-MediaBrowser-Auth-Token")
 
 	requestOrigin := strings.TrimSpace(info.ClientOrigin)
 	publicOrigin := strings.TrimRight(strings.TrimSpace(info.PublicBase), "/")
@@ -139,6 +235,24 @@ func (g *Gateway) rewriteResponseHeaders(response *http.Response, info *targetIn
 
 	for _, name := range []string{"Location", "Content-Location"} {
 		if value := headers.Get(name); value != "" {
+			if name == "Location" && isRedirectStatus(response.StatusCode) && info != nil && info.RedirectMode != "" && info.RedirectMode != redirectModeProxy {
+				if ref, err := url.Parse(strings.TrimSpace(value)); err == nil {
+					resolved := info.URL.ResolveReference(ref)
+					effDefault := g.liveRuntime().DefaultUpstream
+					if info.DefaultUpstream != nil {
+						effDefault = info.DefaultUpstream
+					}
+					var pubBase *url.URL
+					if info.PublicBase != "" {
+						pubBase, _ = url.Parse(info.PublicBase)
+					}
+					if shouldPassthroughRedirect(info.RedirectMode, info.RedirectPatterns, resolved, info.URL, effDefault, pubBase, g.cfg.AllowPrivateTargets) {
+						headers.Set(name, resolved.String())
+						headers.Set("X-Refract-Redirect", "direct")
+						continue
+					}
+				}
+			}
 			if rewritten, resolvedTarget, ok := g.rewriteReferenceWithTarget(value, info.URL, info); ok {
 				headers.Set(name, rewritten)
 				if name == "Location" && isRedirectStatus(response.StatusCode) && g.playback != nil && info != nil {
@@ -161,6 +275,17 @@ func isRedirectStatus(code int) bool {
 		code == http.StatusSeeOther ||
 		code == http.StatusTemporaryRedirect ||
 		code == http.StatusPermanentRedirect
+}
+
+func headerContainsToken(values []string, target string) bool {
+	for _, raw := range values {
+		for _, part := range strings.Split(raw, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), target) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (g *Gateway) rewriteReference(raw string, base *url.URL, info *targetInfo) (string, bool) {
@@ -192,28 +317,46 @@ func (g *Gateway) rewriteReferenceWithTarget(raw string, base *url.URL, info *ta
 
 func (g *Gateway) publicURLForTarget(target *url.URL, info *targetInfo) string {
 	defaultUpstream := g.liveRuntime().DefaultUpstream
-	if info != nil && info.DefaultUpstream != nil {
-		defaultUpstream = info.DefaultUpstream
+	publicBase := ""
+	if info != nil {
+		publicBase = info.PublicBase
+		if info.DefaultUpstream != nil {
+			defaultUpstream = info.DefaultUpstream
+		}
 	}
 	if defaultUpstream != nil && sameOrigin(target, defaultUpstream) {
 		if path, ok := stripBasePath(target.EscapedPath(), defaultUpstream.EscapedPath()); ok {
-			publicURL := strings.TrimRight(info.PublicBase, "/") + path
+			publicURL := strings.TrimRight(publicBase, "/") + path
 			if target.RawQuery != "" {
 				publicURL += "?" + target.RawQuery
 			}
 			if target.Fragment != "" {
-				publicURL += "#" + target.EscapedFragment()
+				publicURL += "#" + (&url.URL{Fragment: target.Fragment}).EscapedFragment()
 			}
 			return publicURL
 		}
 	}
-	return g.signedDynamicURL(target, info.PublicBase)
+	if info != nil && info.ProxyMode == domainProxyModeStandard && info.IngressScope != "" {
+		return g.signedScopedDynamicURL(info.IngressScope, target, publicBase)
+	}
+	return g.signedDynamicURL(target, publicBase)
+}
+
+func (g *Gateway) signedScopedDynamicURL(scope string, target *url.URL, publicBase string) string {
+	copyURL := *target
+	copyURL.Fragment = ""
+	expires, signature := g.liveSigner().SignScoped(scope, &copyURL)
+	return formatSignedDynamicURL(&copyURL, target.Fragment, publicBase, expires, signature)
 }
 
 func (g *Gateway) signedDynamicURL(target *url.URL, publicBase string) string {
 	copyURL := *target
 	copyURL.Fragment = ""
 	expires, signature := g.liveSigner().Sign(&copyURL)
+	return formatSignedDynamicURL(&copyURL, target.Fragment, publicBase, expires, signature)
+}
+
+func formatSignedDynamicURL(copyURL *url.URL, fragment, publicBase, expires, signature string) string {
 	path := copyURL.EscapedPath()
 	if path == "" {
 		path = "/"
@@ -221,8 +364,8 @@ func (g *Gateway) signedDynamicURL(target *url.URL, publicBase string) string {
 	rawTarget := copyURL.Scheme + "://" + copyURL.Host + path
 	query := appendGatewaySignature(copyURL.RawQuery, expires, signature)
 	publicURL := strings.TrimRight(publicBase, "/") + "/" + rawTarget + "?" + query
-	if target.Fragment != "" {
-		publicURL += "#" + target.EscapedFragment()
+	if fragment != "" {
+		publicURL += "#" + (&url.URL{Fragment: fragment}).EscapedFragment()
 	}
 	return publicURL
 }
@@ -326,18 +469,23 @@ func rewriteKind(contentType, path string) string {
 	}
 }
 
-func (g *Gateway) rewriteJSON(body []byte, info *targetInfo) ([]byte, error) {
+func (g *Gateway) rewriteJSON(body []byte, info *targetInfo) ([]byte, bool, error) {
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
 	var value any
 	if err := decoder.Decode(&value); err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	userBanned := false
 	if g.playback != nil && info != nil {
-		g.playback.ObserveJSONResponse(info.PlaybackMeta, value)
+		userBanned = g.playback.ObserveJSONResponse(info.PlaybackMeta, value)
+	}
+	if userBanned {
+		return nil, true, nil
 	}
 	rewritten, _ := g.rewriteJSONValue(value, "", info)
-	return json.Marshal(rewritten)
+	out, err := json.Marshal(rewritten)
+	return out, false, err
 }
 
 func (g *Gateway) rewriteJSONValue(value any, key string, info *targetInfo) (any, bool) {

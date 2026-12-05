@@ -32,6 +32,11 @@ type runtimeSettings struct {
 	MaxConcurrentPerIP           int    `json:"max_concurrent_per_ip"`
 	MaxDownloadMbitPerIP         int64  `json:"max_download_mbps_per_ip"`
 	UpstreamIPMode               string `json:"upstream_ip_mode,omitempty"`
+	ImageCacheEnabled            bool   `json:"image_cache_enabled,omitempty"`
+	ImageCacheMaxMB              int    `json:"image_cache_max_mb,omitempty"`
+	ImageCacheTTLSeconds         int    `json:"image_cache_ttl_seconds,omitempty"`
+	RedirectMode                 string `json:"redirect_mode,omitempty"`
+	RedirectRules                string `json:"redirect_rules,omitempty"`
 }
 
 type runtimeSettingsView struct {
@@ -184,7 +189,26 @@ func runtimeSettingsFromConfig(cfg Config) runtimeSettings {
 		MaxConcurrentPerIP:           cfg.MaxConcurrentPerIP,
 		MaxDownloadMbitPerIP:         bytesToMegabits(cfg.MaxDownloadBPSPerIP),
 		UpstreamIPMode:               upstreamIPModeOrAuto(cfg.UpstreamIPMode),
+		ImageCacheEnabled:            cfg.ImageCacheEnabled,
+		ImageCacheMaxMB:              nonZeroInt(cfg.ImageCacheMaxMB, defaultImageCacheMaxMB),
+		ImageCacheTTLSeconds:         nonZeroInt(cfg.ImageCacheTTLSeconds, defaultImageCacheTTLSeconds),
+		RedirectMode:                 redirectModeOrProxy(cfg.RedirectMode),
+		RedirectRules:                strings.TrimSpace(cfg.RedirectRules),
 	}
+}
+
+func nonZeroInt(v, fallback int) int {
+	if v > 0 {
+		return v
+	}
+	return fallback
+}
+
+func redirectModeOrProxy(raw string) string {
+	if norm, ok := normalizeRedirectMode(raw); ok {
+		return norm
+	}
+	return redirectModeProxy
 }
 
 func upstreamIPModeOrAuto(raw string) string {
@@ -204,10 +228,10 @@ func applyRuntimeSettings(base Config, settings runtimeSettings) (Config, runtim
 	var err error
 	if settings.DefaultUpstream != "" {
 		defaultUpstream, err = parseHTTPURL(settings.DefaultUpstream)
-		if err != nil || (defaultUpstream.Path != "" && defaultUpstream.Path != "/") || defaultUpstream.RawQuery != "" || defaultUpstream.Fragment != "" {
-			return Config{}, runtimeSettings{}, errors.New("default upstream must contain only an HTTP/HTTPS origin")
+		if err != nil || defaultUpstream.RawQuery != "" || defaultUpstream.Fragment != "" || strings.Contains(defaultUpstream.Path, "..") {
+			return Config{}, runtimeSettings{}, errors.New("default upstream must be an HTTP/HTTPS origin without query or fragment")
 		}
-		defaultUpstream.Path = ""
+		defaultUpstream.Path = strings.TrimRight(defaultUpstream.Path, "/")
 		settings.DefaultUpstream = defaultUpstream.String()
 	}
 	patterns, err := parseTargetPatterns(settings.AllowedUpstreams)
@@ -242,6 +266,28 @@ func applyRuntimeSettings(base Config, settings runtimeSettings) (Config, runtim
 	if !ipModeOK {
 		return Config{}, runtimeSettings{}, errors.New("upstream IP mode must be auto, ipv4_first, ipv4_only, ipv6_first, or ipv6_only")
 	}
+	imgMaxMB := settings.ImageCacheMaxMB
+	if imgMaxMB == 0 {
+		imgMaxMB = defaultImageCacheMaxMB
+	}
+	if imgMaxMB < 16 || imgMaxMB > 4096 {
+		return Config{}, runtimeSettings{}, errors.New("image cache max MB must be between 16 and 4096")
+	}
+	imgTTL := settings.ImageCacheTTLSeconds
+	if imgTTL == 0 {
+		imgTTL = defaultImageCacheTTLSeconds
+	}
+	if imgTTL < 60 || imgTTL > 604800 {
+		return Config{}, runtimeSettings{}, errors.New("image cache TTL must be between 60 and 604800 seconds")
+	}
+	redirMode, redirOK := normalizeRedirectMode(settings.RedirectMode)
+	if !redirOK {
+		return Config{}, runtimeSettings{}, errors.New("redirect_mode must be proxy, direct_matched, or direct_all")
+	}
+	_, redirRules, redirErr := validateRedirectRules(settings.RedirectRules)
+	if redirErr != nil {
+		return Config{}, runtimeSettings{}, redirErr
+	}
 	base.DefaultUpstream = defaultUpstream
 	base.AllowedUpstreamsRaw = settings.AllowedUpstreams
 	base.AllowedUpstreams = patterns
@@ -256,6 +302,11 @@ func applyRuntimeSettings(base Config, settings runtimeSettings) (Config, runtim
 	base.MaxConcurrentPerIP = settings.MaxConcurrentPerIP
 	base.MaxDownloadBPSPerIP = megabitsToBytes(settings.MaxDownloadMbitPerIP)
 	base.UpstreamIPMode = ipMode
+	base.ImageCacheEnabled = settings.ImageCacheEnabled
+	base.ImageCacheMaxMB = imgMaxMB
+	base.ImageCacheTTLSeconds = imgTTL
+	base.RedirectMode = redirMode
+	base.RedirectRules = redirRules
 	return base, runtimeSettingsFromConfig(base), nil
 }
 

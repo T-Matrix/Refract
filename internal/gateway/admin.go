@@ -203,7 +203,7 @@ func (a *adminServer) servePanelHTML(w http.ResponseWriter, r *http.Request) {
 		bodyTag = `<body class="panel-page mode-controller" data-role="controller">`
 	}
 	rendered := strings.Replace(string(data), `<body class="panel-page">`, bodyTag, 1)
-	rendered = strings.Replace(rendered, ">v2.0.0-beta.1<", ">v"+normalizedVersion(Version)+"<", 1)
+	rendered = strings.Replace(rendered, ">v2.0.0<", ">v"+normalizedVersion(Version)+"<", 1)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Length", strconv.Itoa(len(rendered)))
@@ -309,6 +309,14 @@ func (a *adminServer) handleAPI(w http.ResponseWriter, r *http.Request) {
 		a.handleAxisNowDNS(w, r)
 		return
 	}
+	if path == "/_admin/api/axisnow-dns/accounts" {
+		a.handleAxisNowDNSAccounts(w, r)
+		return
+	}
+	if strings.HasPrefix(path, "/_admin/api/axisnow-dns/accounts/") {
+		a.handleAxisNowDNSAccountItem(w, r)
+		return
+	}
 	if path == "/_admin/api/axisnow-dns/test" {
 		a.handleAxisNowDNSTest(w, r)
 		return
@@ -359,6 +367,30 @@ func (a *adminServer) handleAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	if path == "/_admin/api/playbacks/terminate" {
 		a.handlePlaybackTerminate(w, r)
+		return
+	}
+	if path == "/_admin/api/playbacks/accounts" {
+		a.handlePlaybackAccounts(w, r)
+		return
+	}
+	if path == "/_admin/api/playbacks/terminate-user" {
+		a.handlePlaybackTerminateUser(w, r)
+		return
+	}
+	if path == "/_admin/api/playbacks/bans" {
+		a.handlePlaybackUserBans(w, r)
+		return
+	}
+	if strings.HasPrefix(path, "/_admin/api/playbacks/bans/") {
+		a.handlePlaybackUserBanDelete(w, r)
+		return
+	}
+	if path == "/_admin/api/cache/stats" {
+		a.handleImageCacheStats(w, r)
+		return
+	}
+	if path == "/_admin/api/cache/purge" {
+		a.handleImageCachePurge(w, r)
 		return
 	}
 	if strings.HasPrefix(path, "/_admin/api/connections/") {

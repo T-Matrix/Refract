@@ -391,10 +391,24 @@ func openTelemetryStore(path, username, passwordHash string) (*telemetryStore, e
 			created_at INTEGER NOT NULL,
 			updated_at INTEGER NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS playback_user_bans (
+			id TEXT PRIMARY KEY,
+			user_name TEXT NOT NULL,
+			upstream_host TEXT NOT NULL DEFAULT '*',
+			emby_server_name TEXT NOT NULL DEFAULT '',
+			reason TEXT NOT NULL DEFAULT '',
+			user_ids_json TEXT NOT NULL DEFAULT '[]',
+			device_ids_json TEXT NOT NULL DEFAULT '[]',
+			token_hashes_json TEXT NOT NULL DEFAULT '[]',
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL,
+			UNIQUE(user_name COLLATE NOCASE, upstream_host COLLATE NOCASE)
+		)`,
 		`CREATE TABLE IF NOT EXISTS smart_dns_profiles (
 			id TEXT PRIMARY KEY,
 			name TEXT NOT NULL,
 			description TEXT NOT NULL DEFAULT '',
+			account_id TEXT NOT NULL DEFAULT '',
 			provider_uuid TEXT NOT NULL DEFAULT '',
 			provider_source TEXT NOT NULL DEFAULT 'platform',
 			provider_type TEXT NOT NULL DEFAULT '',
@@ -504,6 +518,10 @@ func openTelemetryStore(path, username, passwordHash string) (*telemetryStore, e
 	if err := ensureSQLiteColumn(db, "edge_domains", "smart_dns_json", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate edge_domains smart_dns_json: %w", err)
+	}
+	if err := ensureSQLiteColumn(db, "smart_dns_profiles", "account_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate smart_dns_profiles account_id: %w", err)
 	}
 	if err := ensureSQLiteColumn(db, "node_nic_state", "sampled_at", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		_ = db.Close()

@@ -7,23 +7,31 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"time"
 )
 
 type targetInfo struct {
-	URL               *url.URL
-	Dynamic           bool
-	PublicBase        string
-	ClientOrigin      string
-	DialAddresses     []string
-	PassClientIP      *bool
-	DisableCache      *bool
-	DefaultUpstream   *url.URL
-	RewriteMaxBytes   int64
-	PlaybackMeta      playbackRequestMeta
-	PlayingReportBody []byte
+	URL                 *url.URL
+	Dynamic             bool
+	ProxyMode           string
+	IngressScope        string
+	PublicBase          string
+	ClientOrigin        string
+	DialAddresses       []string
+	UpstreamInsecureTLS bool
+	PassClientIP        *bool
+	DisableCache        *bool
+	DefaultUpstream     *url.URL
+	RewriteMaxBytes     int64
+	ImageCacheKey       string
+	ImageCacheTTL       time.Duration
+	RedirectMode        string
+	RedirectPatterns    []TargetPattern
+	PlaybackMeta        playbackRequestMeta
+	PlayingReportBody   []byte
 }
 
 type targetContextKey struct{}
@@ -375,11 +383,15 @@ func sameRequestHost(target *url.URL, requestHost string) bool {
 	}
 	requestPort := requestURL.Port()
 	targetPort := target.Port()
+	defaultPort := "80"
+	if strings.EqualFold(target.Scheme, "https") {
+		defaultPort = "443"
+	}
 	if requestPort == "" {
-		return targetPort == "" || targetPort == effectivePort(target)
+		return targetPort == "" || targetPort == defaultPort
 	}
 	if targetPort == "" {
-		return requestPort == effectivePort(target)
+		return requestPort == defaultPort
 	}
 	return requestPort == targetPort
 }
@@ -391,7 +403,16 @@ func hasHTTPPrefix(value string) bool {
 
 func defaultTarget(base *url.URL, requestURL *url.URL) *url.URL {
 	target := *base
-	target.Path = joinURLPath(base.Path, requestURL.Path)
+	reqPath := requestURL.Path
+	cleaned := "/"
+	if reqPath != "" {
+		hadTrailingSlash := strings.HasSuffix(reqPath, "/")
+		cleaned = path.Clean("/" + reqPath)
+		if hadTrailingSlash && cleaned != "/" {
+			cleaned += "/"
+		}
+	}
+	target.Path = joinURLPath(base.Path, cleaned)
 	target.RawPath = ""
 	target.RawQuery = requestURL.RawQuery
 	target.ForceQuery = requestURL.ForceQuery

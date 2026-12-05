@@ -29,7 +29,7 @@ Refract 一键部署脚本
 选项：
   --domain DOMAIN          已解析到 VPS 的域名
   --role ROLE              运行模式：standalone（单机，默认）或 controller（集群控制面）
-  --version TAG            旧版 systemd 指定更新目标标签（如 v2.0.0-beta.1）；不传则拉取 Latest
+  --version TAG            旧版 systemd 指定更新目标标签（如 v2.0.0）；不传则拉取 Latest
   --upstream URL           默认上游，例如 https://emby.example.com；交互安装可留空
   --allow-hosts LIST       可直接访问的初始上游，逗号分隔
   --admin-user USER        初始管理员用户名，默认 admin

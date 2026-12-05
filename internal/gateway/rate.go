@@ -74,9 +74,10 @@ func (m *rateMeter) flushClientRates(elapsed time.Duration) {
 	}
 	for ip, bytesPerSecond := range current {
 		if bytesPerSecond > 0 {
-			if elapsed > 0 {
-				bytesPerSecond = int64(float64(bytesPerSecond) / elapsed.Seconds())
+			if elapsed < time.Second {
+				elapsed = time.Second
 			}
+			bytesPerSecond = int64(float64(bytesPerSecond) / elapsed.Seconds())
 			sink(ip, bytesPerSecond)
 		}
 	}
@@ -132,11 +133,131 @@ func (m *rateMeter) Snapshot(active int64) liveSnapshot {
 	}
 }
 
+type domainTrafficSnapshot struct {
+	UploadBPS      int64
+	DownloadBPS    int64
+	UploadTotal    int64
+	DownloadTotal  int64
+	ActiveRequests int64
+}
+
+// domainTrafficCounter tracks per-domain byte throughput and active connections
+// without spawning per-domain background goroutines.
+type domainTrafficCounter struct {
+	uploadTotal   atomic.Int64
+	downloadTotal atomic.Int64
+	active        atomic.Int64
+	epoch         time.Time
+
+	mu       sync.Mutex
+	curSec   int64
+	curUp    int64
+	curDown  int64
+	prevSec  int64
+	prevUp   int64
+	prevDown int64
+}
+
+func newDomainTrafficCounter() *domainTrafficCounter {
+	return &domainTrafficCounter{epoch: time.Now()}
+}
+
+func (c *domainTrafficCounter) monotonicSec() int64 {
+	if c == nil || c.epoch.IsZero() {
+		return time.Now().Unix()
+	}
+	return int64(time.Since(c.epoch)/time.Second) + 1
+}
+
+func (c *domainTrafficCounter) rollLocked(nowSec int64) {
+	if c.curSec == 0 {
+		c.curSec = nowSec
+		return
+	}
+	if nowSec > c.curSec {
+		c.prevSec = c.curSec
+		c.prevUp = c.curUp
+		c.prevDown = c.curDown
+		c.curSec = nowSec
+		c.curUp = 0
+		c.curDown = 0
+	}
+}
+
+func (c *domainTrafficCounter) AddUpload(value int64) {
+	if c == nil || value <= 0 {
+		return
+	}
+	c.uploadTotal.Add(value)
+	nowSec := c.monotonicSec()
+	c.mu.Lock()
+	c.rollLocked(nowSec)
+	c.curUp += value
+	c.mu.Unlock()
+}
+
+func (c *domainTrafficCounter) AddDownload(value int64) {
+	if c == nil || value <= 0 {
+		return
+	}
+	c.downloadTotal.Add(value)
+	nowSec := c.monotonicSec()
+	c.mu.Lock()
+	c.rollLocked(nowSec)
+	c.curDown += value
+	c.mu.Unlock()
+}
+
+func (c *domainTrafficCounter) AddActive(delta int64) {
+	if c == nil {
+		return
+	}
+	c.active.Add(delta)
+}
+
+func (c *domainTrafficCounter) Snapshot() domainTrafficSnapshot {
+	if c == nil {
+		return domainTrafficSnapshot{}
+	}
+	nowSec := c.monotonicSec()
+	var upBPS, downBPS int64
+	c.mu.Lock()
+	switch {
+	case c.curSec == nowSec:
+		upBPS = c.curUp
+		downBPS = c.curDown
+		if c.prevSec == nowSec-1 {
+			if c.prevUp > upBPS {
+				upBPS = c.prevUp
+			}
+			if c.prevDown > downBPS {
+				downBPS = c.prevDown
+			}
+		}
+	case c.curSec == nowSec-1:
+		upBPS = c.curUp
+		downBPS = c.curDown
+	}
+	c.mu.Unlock()
+	active := c.active.Load()
+	if active < 0 {
+		active = 0
+	}
+	return domainTrafficSnapshot{
+		UploadBPS:      upBPS,
+		DownloadBPS:    downBPS,
+		UploadTotal:    c.uploadTotal.Load(),
+		DownloadTotal:  c.downloadTotal.Load(),
+		ActiveRequests: active,
+	}
+}
+
 type countingReadCloser struct {
 	io.ReadCloser
-	meter *rateMeter
-	flow  *connectionFlow
-	count atomic.Int64
+	meter       *rateMeter
+	flow        *connectionFlow
+	domainStats *domainTrafficCounter
+	count       atomic.Int64
 }
 
 func (r *countingReadCloser) Read(buffer []byte) (int, error) {
@@ -145,6 +266,7 @@ func (r *countingReadCloser) Read(buffer []byte) (int, error) {
 		r.count.Add(int64(read))
 		r.meter.AddUpload(int64(read))
 		r.flow.AddUpload(int64(read))
+		r.domainStats.AddUpload(int64(read))
 	}
 	return read, err
 }
@@ -153,18 +275,20 @@ func (r *countingReadCloser) Count() int64 { return r.count.Load() }
 
 type meteredConn struct {
 	net.Conn
-	meter     *rateMeter
-	flow      *connectionFlow
-	clientIP  string
-	bandwidth *bandwidthLimiter
-	quota     *domainQuotaAccount
-	context   context.Context
+	meter       *rateMeter
+	flow        *connectionFlow
+	domainStats *domainTrafficCounter
+	clientIP    string
+	bandwidth   *bandwidthLimiter
+	quota       *domainQuotaAccount
+	context     context.Context
 }
 
 func (c *meteredConn) Read(buffer []byte) (int, error) {
 	read, err := c.Conn.Read(buffer)
 	c.meter.AddUpload(int64(read))
 	c.flow.AddUpload(int64(read))
+	c.domainStats.AddUpload(int64(read))
 	return read, err
 }
 
@@ -173,6 +297,7 @@ func (c *meteredConn) Write(buffer []byte) (int, error) {
 	c.meter.AddDownload(int64(written))
 	c.meter.AddClientDownload(c.clientIP, int64(written))
 	c.flow.AddDownload(int64(written))
+	c.domainStats.AddDownload(int64(written))
 	return written, err
 }
 

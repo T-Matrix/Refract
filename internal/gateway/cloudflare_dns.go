@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -41,11 +42,97 @@ type cloudflareDNSSettings struct {
 	TokenSet       bool               `json:"token_set"`
 	ZoneID         string             `json:"zone_id"`
 	RootDomain     string             `json:"root_domain"`
+	CachedZones    []cfZone           `json:"cached_zones,omitempty"`
 	Proxied        bool               `json:"proxied"`
 	TTL            int                `json:"ttl"`
 	FailoverGroups []dnsFailoverGroup `json:"failover_groups"`
 	LastSyncAt     int64              `json:"last_sync_at"`
 	LastError      string             `json:"last_error,omitempty"`
+}
+
+func normalizeCFZones(zones []cfZone) []cfZone {
+	if len(zones) == 0 {
+		return nil
+	}
+	byName := make(map[string]cfZone, len(zones))
+	for _, z := range zones {
+		id := strings.TrimSpace(z.ID)
+		name := normalizeDomainHostname(z.Name)
+		if id == "" || name == "" {
+			continue
+		}
+		item := cfZone{
+			ID:     id,
+			Name:   name,
+			Status: strings.TrimSpace(z.Status),
+		}
+		if prev, exists := byName[name]; exists {
+			if strings.EqualFold(prev.Status, "active") && !strings.EqualFold(item.Status, "active") {
+				continue
+			}
+		}
+		byName[name] = item
+	}
+	if len(byName) == 0 {
+		return nil
+	}
+	out := make([]cfZone, 0, len(byName))
+	for _, z := range byName {
+		out = append(out, z)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+func (s cloudflareDNSSettings) effectiveZones() []cfZone {
+	zones := normalizeCFZones(s.CachedZones)
+	if zID, rDom := strings.TrimSpace(s.ZoneID), normalizeDomainHostname(s.RootDomain); zID != "" && rDom != "" {
+		found := false
+		for _, z := range zones {
+			if strings.EqualFold(z.Name, rDom) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			zones = normalizeCFZones(append(zones, cfZone{ID: zID, Name: rDom, Status: "active"}))
+		}
+	}
+	return zones
+}
+
+func (s cloudflareDNSSettings) matchCachedZone(host string) (cfZone, bool) {
+	base := edgeDomainBaseHost(host)
+	if base == "" {
+		return cfZone{}, false
+	}
+	var best cfZone
+	bestLen := 0
+	for _, z := range s.effectiveZones() {
+		if hostnameBelongsToRoot(base, z.Name) && len(z.Name) > bestLen {
+			best = z
+			bestLen = len(z.Name)
+		}
+	}
+	return best, bestLen > 0
+}
+
+func (s cloudflareDNSSettings) MatchesHost(host string) bool {
+	_, ok := s.matchCachedZone(host)
+	return ok
+}
+
+func (s cloudflareDNSSettings) PrimaryZoneName() string {
+	if r := normalizeDomainHostname(s.RootDomain); r != "" {
+		return r
+	}
+	zones := s.effectiveZones()
+	if len(zones) > 0 {
+		return zones[0].Name
+	}
+	return ""
 }
 
 type cloudflareDNSStored struct {
@@ -149,6 +236,9 @@ func (s *telemetryStore) LoadCloudflareDNS(ctx context.Context) cloudflareDNSSto
 	if loaded.TTL <= 0 {
 		loaded.TTL = 60
 	}
+	loaded.RootDomain = normalizeDomainHostname(loaded.RootDomain)
+	loaded.ZoneID = strings.TrimSpace(loaded.ZoneID)
+	loaded.CachedZones = loaded.effectiveZones()
 	loaded.TokenSet = loaded.EncryptedToken != ""
 	return loaded
 }
@@ -157,6 +247,9 @@ func (s *telemetryStore) SaveCloudflareDNS(ctx context.Context, stored cloudflar
 	if stored.FailoverGroups == nil {
 		stored.FailoverGroups = []dnsFailoverGroup{}
 	}
+	stored.RootDomain = normalizeDomainHostname(stored.RootDomain)
+	stored.ZoneID = strings.TrimSpace(stored.ZoneID)
+	stored.CachedZones = normalizeCFZones(stored.CachedZones)
 	stored.TokenSet = stored.EncryptedToken != ""
 	data, err := json.Marshal(stored)
 	if err != nil {
@@ -213,9 +306,6 @@ func normalizeFailoverGroups(groups []dnsFailoverGroup, rootDomain string, exist
 		hostname := normalizeDomainHostname(g.Hostname)
 		if hostname == "" || net.ParseIP(hostname) != nil || !validRuleDomain(hostname) {
 			return nil, fmt.Errorf("failover group #%d has invalid hostname %q", i+1, g.Hostname)
-		}
-		if rootDomain != "" && !hostnameBelongsToRoot(hostname, rootDomain) {
-			return nil, fmt.Errorf("failover hostname %q must belong to root domain %q", hostname, rootDomain)
 		}
 		if _, dup := seenHosts[hostname]; dup {
 			return nil, fmt.Errorf("duplicate failover hostname %q", hostname)
@@ -350,6 +440,7 @@ func (m *cloudflareDNSManager) resolveZone(ctx context.Context, token, rootDomai
 		if err := m.cfDo(ctx, token, http.MethodGet, "/zones/"+url.PathEscape(zoneID), nil, &z); err != nil {
 			return cfZone{}, err
 		}
+		z.Name = normalizeDomainHostname(z.Name)
 		return z, nil
 	}
 	if rootDomain == "" {
@@ -362,7 +453,133 @@ func (m *cloudflareDNSManager) resolveZone(ctx context.Context, token, rootDomai
 	if len(zones) == 0 {
 		return cfZone{}, fmt.Errorf("cloudflare zone not found for %q", rootDomain)
 	}
+	zones[0].Name = normalizeDomainHostname(zones[0].Name)
 	return zones[0], nil
+}
+
+func (m *cloudflareDNSManager) listZones(ctx context.Context, token string) ([]cfZone, error) {
+	var discovered []cfZone
+	for page := 1; page <= 5; page++ {
+		var batch []cfZone
+		if err := m.cfDo(ctx, token, http.MethodGet, fmt.Sprintf("/zones?per_page=50&page=%d", page), nil, &batch); err != nil {
+			return nil, err
+		}
+		discovered = append(discovered, batch...)
+		if len(batch) < 50 {
+			break
+		}
+	}
+	return normalizeCFZones(discovered), nil
+}
+
+func (m *cloudflareDNSManager) lookupZoneByHostSuffixes(ctx context.Context, token, host string) (cfZone, error) {
+	base := edgeDomainBaseHost(host)
+	labels := strings.Split(base, ".")
+	if len(labels) < 2 {
+		return cfZone{}, fmt.Errorf("invalid domain %q", host)
+	}
+	var lastErr error
+	for i := 0; i <= len(labels)-2; i++ {
+		candidate := strings.Join(labels[i:], ".")
+		var zones []cfZone
+		err := m.cfDo(ctx, token, http.MethodGet, "/zones?name="+url.QueryEscape(candidate), nil, &zones)
+		if err != nil {
+			lastErr = err
+			msg := strings.ToLower(err.Error())
+			if strings.Contains(msg, "401") || strings.Contains(msg, "invalid access token") || strings.Contains(msg, "authentication error") {
+				return cfZone{}, err
+			}
+			continue
+		}
+		if len(zones) > 0 {
+			norm := normalizeCFZones(zones)
+			if len(norm) > 0 {
+				return norm[0], nil
+			}
+		}
+	}
+	if lastErr != nil {
+		return cfZone{}, lastErr
+	}
+	return cfZone{}, fmt.Errorf("域名 %q 不属于当前 Cloudflare Token 有权管理的任何区域", host)
+}
+
+func (m *cloudflareDNSManager) persistZones(ctx context.Context, discovered []cfZone, replaceFull bool) []cfZone {
+	norm := normalizeCFZones(discovered)
+	if m == nil || m.store == nil || len(norm) == 0 {
+		return norm
+	}
+	m.cfgMu.Lock()
+	defer m.cfgMu.Unlock()
+	fresh := m.store.LoadCloudflareDNS(ctx)
+	var next []cfZone
+	if replaceFull {
+		next = norm
+	} else {
+		next = normalizeCFZones(append(fresh.CachedZones, norm...))
+	}
+	fresh.CachedZones = next
+	if len(next) > 0 {
+		if strings.TrimSpace(fresh.RootDomain) == "" && strings.TrimSpace(fresh.ZoneID) == "" {
+			fresh.RootDomain = next[0].Name
+			fresh.ZoneID = next[0].ID
+		}
+	}
+	_ = m.store.SaveCloudflareDNS(ctx, fresh)
+	return next
+}
+
+func (m *cloudflareDNSManager) resolveZoneWithToken(ctx context.Context, stored *cloudflareDNSStored, token, host string) (cfZone, error) {
+	if stored != nil {
+		if z, ok := stored.matchCachedZone(host); ok {
+			return z, nil
+		}
+	}
+	if zones, err := m.listZones(ctx, token); err == nil && len(zones) > 0 {
+		merged := m.persistZones(ctx, zones, true)
+		if stored != nil {
+			stored.CachedZones = merged
+			if stored.RootDomain == "" && len(merged) > 0 {
+				stored.RootDomain = merged[0].Name
+				stored.ZoneID = merged[0].ID
+			}
+		}
+		tmp := cloudflareDNSSettings{CachedZones: merged}
+		if z, ok := tmp.matchCachedZone(host); ok {
+			return z, nil
+		}
+	}
+	z, lErr := m.lookupZoneByHostSuffixes(ctx, token, host)
+	if lErr == nil && z.ID != "" {
+		merged := m.persistZones(ctx, []cfZone{z}, false)
+		if stored != nil {
+			stored.CachedZones = merged
+			if stored.RootDomain == "" {
+				stored.RootDomain = z.Name
+				stored.ZoneID = z.ID
+			}
+		}
+		return z, nil
+	}
+	if lErr != nil {
+		return cfZone{}, lErr
+	}
+	return cfZone{}, fmt.Errorf("域名 %q 不属于当前 Cloudflare Token 有权管理的任何区域", host)
+}
+
+func (m *cloudflareDNSManager) ResolveZoneForHost(ctx context.Context, host string) (cloudflareDNSStored, string, cfZone, error) {
+	if m == nil {
+		return cloudflareDNSStored{}, "", cfZone{}, errors.New("cloudflare DNS manager unavailable")
+	}
+	stored, token, err := m.activeCredentials(ctx)
+	if err != nil {
+		return stored, "", cfZone{}, err
+	}
+	if !stored.Enabled || token == "" {
+		return stored, "", cfZone{}, errors.New("cloudflare DNS is disabled or token missing")
+	}
+	zone, err := m.resolveZoneWithToken(ctx, &stored, token, host)
+	return stored, token, zone, err
 }
 
 func (m *cloudflareDNSManager) listRecords(ctx context.Context, token, zoneID, recordType, name string) ([]cfDNSRecord, error) {
@@ -558,20 +775,22 @@ func (m *cloudflareDNSManager) syncEdgeDomainDNS(ctx context.Context, dom edgeDo
 		return nil
 	}
 	oldHost := strings.ToLower(strings.TrimSpace(oldDomain))
-	if oldHost != "" && oldHost != dom.Domain && hostnameBelongsToRoot(edgeDomainBaseHost(oldHost), stored.RootDomain) {
+	if oldHost != "" && oldHost != dom.Domain {
 		if dom.DNSMode != domainDNSAxisNowSmart || (dom.SmartDNS != nil && dom.SmartDNS.AutoCFCNAME) {
-			_ = m.deleteRecords(ctx, token, stored.ZoneID, "A", oldHost)
-			_ = m.deleteRecords(ctx, token, stored.ZoneID, "AAAA", oldHost)
-			_ = m.deleteRecords(ctx, token, stored.ZoneID, "CNAME", oldHost)
+			if oldZone, zErr := m.resolveZoneWithToken(ctx, &stored, token, oldHost); zErr == nil && oldZone.ID != "" {
+				_ = m.deleteRecords(ctx, token, oldZone.ID, "A", oldHost)
+				_ = m.deleteRecords(ctx, token, oldZone.ID, "AAAA", oldHost)
+				_ = m.deleteRecords(ctx, token, oldZone.ID, "CNAME", oldHost)
+			}
 		}
 	}
 	if dom.DNSMode == domainDNSAxisNowSmart {
 		return nil
 	}
-	if !hostnameBelongsToRoot(edgeDomainBaseHost(dom.Domain), stored.RootDomain) {
-		err := fmt.Errorf("domain %q does not belong to root domain %q", dom.Domain, stored.RootDomain)
-		_ = m.store.UpdateEdgeDomainDNSState(ctx, dom.ID, dom.DNSActiveNodeID, dom.DNSLastSyncAt, err.Error())
-		return err
+	targetZone, zErr := m.resolveZoneWithToken(ctx, &stored, token, dom.Domain)
+	if zErr != nil {
+		_ = m.store.UpdateEdgeDomainDNSState(ctx, dom.ID, dom.DNSActiveNodeID, dom.DNSLastSyncAt, zErr.Error())
+		return zErr
 	}
 
 	nodes, err := m.store.ListEdgeNodes(ctx)
@@ -625,7 +844,7 @@ func (m *cloudflareDNSManager) syncEdgeDomainDNS(ctx context.Context, dom edgeDo
 
 	// Compute desired DNS state fingerprint so idle 15s monitor cycles skip redundant Cloudflare API calls.
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%s|%s|%s|%t|%d|", dom.Domain, dom.DNSMode, dom.DNSIPMode, proxied, ttl)
+	_, _ = fmt.Fprintf(h, "%s|%s|%s|%s|%t|%d|", targetZone.ID, dom.Domain, dom.DNSMode, dom.DNSIPMode, proxied, ttl)
 	if dom.DNSMode == domainDNSCloudflareFailover {
 		v4, v6 := effectiveNodeIPs(healthyNodes[0])
 		_, _ = fmt.Fprintf(h, "%s:%s:%s", healthyNodes[0].ID, v4, v6)
@@ -647,7 +866,7 @@ func (m *cloudflareDNSManager) syncEdgeDomainDNS(ctx context.Context, dom edgeDo
 	}
 
 	// Clear any stale CNAME (e.g. from previous axisnow_smart mode) before writing A/AAAA records
-	if err := m.deleteRecords(ctx, token, stored.ZoneID, "CNAME", dom.Domain); err != nil {
+	if err := m.deleteRecords(ctx, token, targetZone.ID, "CNAME", dom.Domain); err != nil {
 		_ = m.store.UpdateEdgeDomainDNSState(ctx, dom.ID, dom.DNSActiveNodeID, dom.DNSLastSyncAt, err.Error())
 		return err
 	}
@@ -655,7 +874,7 @@ func (m *cloudflareDNSManager) syncEdgeDomainDNS(ctx context.Context, dom edgeDo
 	if dom.DNSMode == domainDNSCloudflareFailover {
 		winner := healthyNodes[0]
 		v4, v6 := effectiveNodeIPs(winner)
-		if _, syncErr := m.syncHostIPs(ctx, token, stored.ZoneID, dom.Domain, v4, v6, dom.DNSIPMode, ttl, proxied); syncErr != nil {
+		if _, syncErr := m.syncHostIPs(ctx, token, targetZone.ID, dom.Domain, v4, v6, dom.DNSIPMode, ttl, proxied); syncErr != nil {
 			_ = m.store.UpdateEdgeDomainDNSState(ctx, dom.ID, dom.DNSActiveNodeID, dom.DNSLastSyncAt, syncErr.Error())
 			return syncErr
 		}
@@ -702,7 +921,7 @@ func (m *cloudflareDNSManager) syncEdgeDomainDNS(ctx context.Context, dom edgeDo
 				}
 			}
 		}
-		if syncErr := m.syncHostMultiIPs(ctx, token, stored.ZoneID, dom.Domain, v4s, v6s, dom.DNSIPMode, ttl, proxied); syncErr != nil {
+		if syncErr := m.syncHostMultiIPs(ctx, token, targetZone.ID, dom.Domain, v4s, v6s, dom.DNSIPMode, ttl, proxied); syncErr != nil {
 			_ = m.store.UpdateEdgeDomainDNSState(ctx, dom.ID, "", dom.DNSLastSyncAt, syncErr.Error())
 			return syncErr
 		}
@@ -745,12 +964,17 @@ func (m *cloudflareDNSManager) SyncEdgeDomainCNAME(ctx context.Context, domainID
 	if !stored.Enabled || token == "" {
 		return errors.New("Cloudflare DNS 未启用，请先在设置中配置 Cloudflare API Token")
 	}
-	if !hostnameBelongsToRoot(edgeDomainBaseHost(domainHost), stored.RootDomain) {
-		return fmt.Errorf("域名 %q 不属于 Cloudflare 根域名 %q", domainHost, stored.RootDomain)
+	targetZone, err := m.resolveZoneWithToken(ctx, &stored, token, domainHost)
+	if err != nil {
+		return err
 	}
 	ttl := normalizeCloudflareDNSTTL(stored.TTL)
 	// Fast path: if the desired gray-cloud CNAME already exists, skip redundant delete/upsert calls.
-	if existingCNAMEs, lErr := m.listRecords(ctx, token, stored.ZoneID, "CNAME", domainHost); lErr == nil && len(existingCNAMEs) == 1 {
+	existingCNAMEs, lErr := m.listRecords(ctx, token, targetZone.ID, "CNAME", domainHost)
+	if lErr != nil {
+		return lErr
+	}
+	if len(existingCNAMEs) == 1 {
 		rec := existingCNAMEs[0]
 		if strings.EqualFold(normalizeDomainHostname(rec.Content), targetHost) && !rec.Proxied && rec.TTL == ttl {
 			m.clearDomainSyncCache(domainID)
@@ -758,14 +982,14 @@ func (m *cloudflareDNSManager) SyncEdgeDomainCNAME(ctx context.Context, domainID
 		}
 	}
 	// DNS forbids CNAME coexisting with A/AAAA on the same hostname
-	if err := m.deleteRecords(ctx, token, stored.ZoneID, "A", domainHost); err != nil {
+	if err := m.deleteRecords(ctx, token, targetZone.ID, "A", domainHost); err != nil {
 		return err
 	}
-	if err := m.deleteRecords(ctx, token, stored.ZoneID, "AAAA", domainHost); err != nil {
+	if err := m.deleteRecords(ctx, token, targetZone.ID, "AAAA", domainHost); err != nil {
 		return err
 	}
 	// Always gray-cloud (proxied=false) so AxisNow Geo/ISP routing returns the real edge node IP directly
-	_, err = m.upsertRecord(ctx, token, stored.ZoneID, "CNAME", domainHost, targetHost, ttl, false)
+	_, err = m.upsertRecord(ctx, token, targetZone.ID, "CNAME", domainHost, targetHost, ttl, false)
 	if err == nil {
 		m.clearDomainSyncCache(domainID)
 	}
@@ -786,12 +1010,13 @@ func (m *cloudflareDNSManager) DeleteEdgeDomainDNS(ctx context.Context, dom edge
 	if err != nil || !stored.Enabled || token == "" {
 		return
 	}
-	if !hostnameBelongsToRoot(edgeDomainBaseHost(dom.Domain), stored.RootDomain) {
+	targetZone, zErr := m.resolveZoneWithToken(ctx, &stored, token, dom.Domain)
+	if zErr != nil || targetZone.ID == "" {
 		return
 	}
-	_ = m.deleteRecords(ctx, token, stored.ZoneID, "A", dom.Domain)
-	_ = m.deleteRecords(ctx, token, stored.ZoneID, "AAAA", dom.Domain)
-	_ = m.deleteRecords(ctx, token, stored.ZoneID, "CNAME", dom.Domain)
+	_ = m.deleteRecords(ctx, token, targetZone.ID, "A", dom.Domain)
+	_ = m.deleteRecords(ctx, token, targetZone.ID, "AAAA", dom.Domain)
+	_ = m.deleteRecords(ctx, token, targetZone.ID, "CNAME", dom.Domain)
 }
 
 func (m *cloudflareDNSManager) EvaluateEdgeDomainsDNS(ctx context.Context, now time.Time) (int, error) {
@@ -890,25 +1115,16 @@ func (m *cloudflareDNSManager) activeCredentials(ctx context.Context) (cloudflar
 	}
 	if (strings.TrimSpace(stored.ZoneID) == "" && strings.TrimSpace(stored.RootDomain) != "") ||
 		(strings.TrimSpace(stored.ZoneID) != "" && strings.TrimSpace(stored.RootDomain) == "") {
-		zone, err := m.resolveZone(ctx, token, stored.RootDomain, stored.ZoneID)
-		if err != nil {
-			return stored, "", err
+		if zone, zErr := m.resolveZone(ctx, token, stored.RootDomain, stored.ZoneID); zErr == nil && zone.ID != "" {
+			merged := m.persistZones(ctx, []cfZone{zone}, false)
+			stored.CachedZones = merged
+			if stored.ZoneID == "" {
+				stored.ZoneID = zone.ID
+			}
+			if stored.RootDomain == "" {
+				stored.RootDomain = normalizeDomainHostname(zone.Name)
+			}
 		}
-		m.cfgMu.Lock()
-		fresh := m.store.LoadCloudflareDNS(ctx)
-		if fresh.ZoneID == "" {
-			fresh.ZoneID = zone.ID
-		}
-		if fresh.RootDomain == "" {
-			fresh.RootDomain = normalizeDomainHostname(zone.Name)
-		}
-		_ = m.store.SaveCloudflareDNS(ctx, fresh)
-		stored.ZoneID = fresh.ZoneID
-		stored.RootDomain = fresh.RootDomain
-		m.cfgMu.Unlock()
-	}
-	if strings.TrimSpace(stored.ZoneID) == "" {
-		return stored, "", errors.New("cloudflare zone_id is required")
 	}
 	return stored, token, nil
 }
@@ -925,11 +1141,17 @@ func (m *cloudflareDNSManager) SyncNodeDNS(ctx context.Context, node edgeNodeRec
 	}
 	newHost := normalizeDomainHostname(node.PublicURL)
 	oldHost := normalizeDomainHostname(oldPublicURL)
-	if oldHost != "" && oldHost != newHost && hostnameBelongsToRoot(oldHost, stored.RootDomain) {
-		_ = m.deleteRecords(ctx, token, stored.ZoneID, "A", oldHost)
-		_ = m.deleteRecords(ctx, token, stored.ZoneID, "AAAA", oldHost)
+	if oldHost != "" && oldHost != newHost {
+		if oldZone, zErr := m.resolveZoneWithToken(ctx, &stored, token, oldHost); zErr == nil && oldZone.ID != "" {
+			_ = m.deleteRecords(ctx, token, oldZone.ID, "A", oldHost)
+			_ = m.deleteRecords(ctx, token, oldZone.ID, "AAAA", oldHost)
+		}
 	}
-	if !node.DNSSyncEnabled || newHost == "" || !hostnameBelongsToRoot(newHost, stored.RootDomain) {
+	if !node.DNSSyncEnabled || newHost == "" {
+		return nil
+	}
+	targetZone, zErr := m.resolveZoneWithToken(ctx, &stored, token, newHost)
+	if zErr != nil {
 		return nil
 	}
 	ipv4, ipv6 := effectiveNodeIPs(node)
@@ -937,7 +1159,7 @@ func (m *cloudflareDNSManager) SyncNodeDNS(ctx context.Context, node edgeNodeRec
 		return nil
 	}
 	ttl := normalizeCloudflareDNSTTL(stored.TTL)
-	_, err = m.syncHostIPs(ctx, token, stored.ZoneID, newHost, ipv4, ipv6, node.DNSIPMode, ttl, stored.Proxied)
+	_, err = m.syncHostIPs(ctx, token, targetZone.ID, newHost, ipv4, ipv6, node.DNSIPMode, ttl, stored.Proxied)
 	if err != nil {
 		m.updateSyncStatus(ctx, 0, err.Error())
 		return err
@@ -957,11 +1179,15 @@ func (m *cloudflareDNSManager) DeleteNodeDNS(ctx context.Context, node edgeNodeR
 		return
 	}
 	host := normalizeDomainHostname(node.PublicURL)
-	if host == "" || !hostnameBelongsToRoot(host, stored.RootDomain) {
+	if host == "" {
 		return
 	}
-	_ = m.deleteRecords(ctx, token, stored.ZoneID, "A", host)
-	_ = m.deleteRecords(ctx, token, stored.ZoneID, "AAAA", host)
+	targetZone, zErr := m.resolveZoneWithToken(ctx, &stored, token, host)
+	if zErr != nil || targetZone.ID == "" {
+		return
+	}
+	_ = m.deleteRecords(ctx, token, targetZone.ID, "A", host)
+	_ = m.deleteRecords(ctx, token, targetZone.ID, "AAAA", host)
 }
 
 func (m *cloudflareDNSManager) EvaluateFailoverGroups(ctx context.Context, now time.Time) (int, error) {
@@ -1042,8 +1268,22 @@ func (m *cloudflareDNSManager) evaluateFailoverGroups(ctx context.Context, now t
 			continue
 		}
 
+		groupZone, zErr := m.resolveZoneWithToken(ctx, &stored, token, group.Hostname)
+		if zErr != nil {
+			errMsg := truncateRunes(zErr.Error(), 200)
+			if group.LastError != errMsg {
+				group.LastError = errMsg
+				groupUpdates[group.ID] = *group
+				dirty = true
+			}
+			if firstErr == nil {
+				firstErr = zErr
+			}
+			continue
+		}
+
 		ipv4, ipv6 := effectiveNodeIPs(*winner)
-		desiredHash := fmt.Sprintf("%s|%s|%s|%s|%s|%t|%d", group.Hostname, group.IPMode, winner.ID, ipv4, ipv6, stored.Proxied, ttl)
+		desiredHash := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%t|%d", groupZone.ID, group.Hostname, group.IPMode, winner.ID, ipv4, ipv6, stored.Proxied, ttl)
 		if !force && group.LastError == "" && group.ActiveNodeID == winner.ID {
 			m.syncHashMu.Lock()
 			prevHash := m.lastGroupHash[group.ID]
@@ -1054,7 +1294,7 @@ func (m *cloudflareDNSManager) evaluateFailoverGroups(ctx context.Context, now t
 			}
 		}
 
-		changed, syncErr := m.syncHostIPs(ctx, token, stored.ZoneID, group.Hostname, ipv4, ipv6, group.IPMode, ttl, stored.Proxied)
+		changed, syncErr := m.syncHostIPs(ctx, token, groupZone.ID, group.Hostname, ipv4, ipv6, group.IPMode, ttl, stored.Proxied)
 		if syncErr != nil {
 			errMsg := truncateRunes(syncErr.Error(), 200)
 			if group.LastError != errMsg {
@@ -1194,26 +1434,39 @@ func (m *cloudflareDNSManager) SyncAll(ctx context.Context) (syncedNodes int, sy
 	return syncedNodes + syncedDomains, syncedGroups, lastErr
 }
 
-func (m *cloudflareDNSManager) TestConnection(ctx context.Context, rawToken, rootDomain, zoneID string) (cfZone, error) {
+func (m *cloudflareDNSManager) TestConnection(ctx context.Context, rawToken, rootDomain, zoneID string) (cfZone, []cfZone, error) {
 	stored := m.store.LoadCloudflareDNS(ctx)
 	token := strings.TrimSpace(rawToken)
+	usingSaved := token == ""
 	if token == "" {
 		if stored.EncryptedToken == "" {
-			return cfZone{}, errors.New("cloudflare API token is required")
+			return cfZone{}, nil, errors.New("请先填写 Cloudflare API Token")
 		}
 		decrypted, err := m.cipher.Decrypt(stored.EncryptedToken)
 		if err != nil {
-			return cfZone{}, errors.New("stored cloudflare API token unavailable")
+			return cfZone{}, nil, errors.New("stored cloudflare API token unavailable")
 		}
 		token = decrypted
 	}
-	if strings.TrimSpace(rootDomain) == "" {
-		rootDomain = stored.RootDomain
+	zones, listErr := m.listZones(ctx, token)
+	if strings.TrimSpace(rootDomain) != "" || strings.TrimSpace(zoneID) != "" {
+		if z, err := m.resolveZone(ctx, token, rootDomain, zoneID); err == nil && z.ID != "" {
+			zones = normalizeCFZones(append(zones, z))
+			listErr = nil
+		} else if len(zones) == 0 && listErr == nil {
+			listErr = err
+		}
 	}
-	if strings.TrimSpace(zoneID) == "" {
-		zoneID = stored.ZoneID
+	if listErr != nil && len(zones) == 0 {
+		return cfZone{}, nil, listErr
 	}
-	return m.resolveZone(ctx, token, rootDomain, zoneID)
+	if len(zones) == 0 {
+		return cfZone{}, nil, errors.New("该 Cloudflare API Token 下未识别到任何可用区域（Zone），请确认 Token 具备 Zone:Read 与 DNS:Edit 权限")
+	}
+	if usingSaved {
+		zones = m.persistZones(ctx, zones, true)
+	}
+	return zones[0], zones, nil
 }
 
 /* -------------------- Admin API (/_admin/api/cloudflare-dns*) -------------------- */
@@ -1257,19 +1510,14 @@ func (a *adminServer) handleCloudflareDNS(w http.ResponseWriter, r *http.Request
 		}
 		if req.Enabled && token == "" && current.EncryptedToken == "" {
 			a.gateway.cloudflare.cfgMu.Unlock()
-			a.writeError(w, http.StatusBadRequest, "cloudflare API token is required when enabled")
-			return
-		}
-		if req.Enabled && rootDomain == "" && zoneID == "" {
-			a.gateway.cloudflare.cfgMu.Unlock()
-			a.writeError(w, http.StatusBadRequest, "root_domain or zone_id is required when enabled")
+			a.writeError(w, http.StatusBadRequest, "请先填写 Cloudflare API Token")
 			return
 		}
 		existingGroups := make(map[string]dnsFailoverGroup, len(current.FailoverGroups))
 		for _, g := range current.FailoverGroups {
 			existingGroups[g.ID] = g
 		}
-		groups, err := normalizeFailoverGroups(req.FailoverGroups, rootDomain, existingGroups)
+		groups, err := normalizeFailoverGroups(req.FailoverGroups, "", existingGroups)
 		if err != nil {
 			a.gateway.cloudflare.cfgMu.Unlock()
 			a.writeError(w, http.StatusBadRequest, err.Error())
@@ -1284,12 +1532,54 @@ func (a *adminServer) handleCloudflareDNS(w http.ResponseWriter, r *http.Request
 				return
 			}
 		}
+		plainForResolve := token
+		if plainForResolve == "" && encrypted != "" {
+			plainForResolve, _ = a.gateway.cloudflare.cipher.Decrypt(encrypted)
+		}
+		cachedZones := current.CachedZones
+		if token != "" {
+			cachedZones = nil // token replaced -> re-discover zones for new token
+		}
+		a.gateway.cloudflare.cfgMu.Unlock()
+
+		// Auto-discover all accessible Cloudflare zones when token changed or enabled without cached zones.
+		if plainForResolve != "" && (token != "" || (req.Enabled && len(cachedZones) == 0)) {
+			discoverCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+			discovered, lErr := a.gateway.cloudflare.listZones(discoverCtx, plainForResolve)
+			if lErr == nil && len(discovered) > 0 {
+				cachedZones = discovered
+			} else if token != "" && rootDomain == "" && zoneID == "" && lErr != nil {
+				cancel()
+				a.writeError(w, http.StatusBadRequest, fmt.Sprintf("Cloudflare API Token 验证或区域识别失败：%v", lErr))
+				return
+			}
+			if (rootDomain != "" || zoneID != "") && plainForResolve != "" {
+				if zone, zErr := a.gateway.cloudflare.resolveZone(discoverCtx, plainForResolve, rootDomain, zoneID); zErr == nil && zone.ID != "" {
+					if rootDomain == "" {
+						rootDomain = normalizeDomainHostname(zone.Name)
+					}
+					if zoneID == "" {
+						zoneID = zone.ID
+					}
+					cachedZones = normalizeCFZones(append(cachedZones, zone))
+				}
+			}
+			cancel()
+		} else if rootDomain != "" && zoneID != "" {
+			cachedZones = normalizeCFZones(append(cachedZones, cfZone{ID: zoneID, Name: rootDomain, Status: "active"}))
+		}
+		if len(cachedZones) > 0 && rootDomain == "" && zoneID == "" {
+			rootDomain = cachedZones[0].Name
+			zoneID = cachedZones[0].ID
+		}
+
 		next := cloudflareDNSStored{
 			cloudflareDNSSettings: cloudflareDNSSettings{
 				Enabled:        req.Enabled,
 				TokenSet:       encrypted != "",
 				ZoneID:         zoneID,
 				RootDomain:     rootDomain,
+				CachedZones:    normalizeCFZones(cachedZones),
 				Proxied:        req.Proxied,
 				TTL:            normalizeCloudflareDNSTTL(req.TTL),
 				FailoverGroups: groups,
@@ -1298,23 +1588,22 @@ func (a *adminServer) handleCloudflareDNS(w http.ResponseWriter, r *http.Request
 			},
 			EncryptedToken: encrypted,
 		}
-		plainForResolve := token
-		if plainForResolve == "" && req.Enabled && zoneID != "" && rootDomain == "" && encrypted != "" {
-			plainForResolve, _ = a.gateway.cloudflare.cipher.Decrypt(encrypted)
-		}
-		a.gateway.cloudflare.cfgMu.Unlock()
-
-		// Resolve root_domain when configured with zone_id only so ACME DNS-01 and domain checks work immediately.
-		if req.Enabled && zoneID != "" && rootDomain == "" && plainForResolve != "" {
-			if zone, zErr := a.gateway.cloudflare.resolveZone(r.Context(), plainForResolve, "", zoneID); zErr == nil && zone.Name != "" {
-				rootDomain = normalizeDomainHostname(zone.Name)
-				next.RootDomain = rootDomain
-			}
-		}
 
 		a.gateway.cloudflare.cfgMu.Lock()
 		fresh := a.store.LoadCloudflareDNS(r.Context())
 		next.LastSyncAt = fresh.LastSyncAt
+		if len(fresh.FailoverGroups) > 0 && len(next.FailoverGroups) > 0 {
+			freshMap := make(map[string]dnsFailoverGroup, len(fresh.FailoverGroups))
+			for _, fg := range fresh.FailoverGroups {
+				freshMap[fg.ID] = fg
+			}
+			for i := range next.FailoverGroups {
+				if fg, ok := freshMap[next.FailoverGroups[i].ID]; ok {
+					next.FailoverGroups[i].ActiveNodeID = fg.ActiveNodeID
+					next.FailoverGroups[i].LastSwitchedAt = fg.LastSwitchedAt
+				}
+			}
+		}
 		saveErr := a.store.SaveCloudflareDNS(r.Context(), next)
 		a.gateway.cloudflare.cfgMu.Unlock()
 		if saveErr != nil {
@@ -1322,7 +1611,7 @@ func (a *adminServer) handleCloudflareDNS(w http.ResponseWriter, r *http.Request
 			return
 		}
 		a.gateway.cloudflare.clearSyncCache()
-		a.auditRequest(r, "dns.settings", rootDomain, fmt.Sprintf("enabled=%t groups=%d proxied=%t", next.Enabled, len(groups), next.Proxied), true)
+		a.auditRequest(r, "dns.settings", next.PrimaryZoneName(), fmt.Sprintf("enabled=%t zones=%d groups=%d proxied=%t", next.Enabled, len(next.CachedZones), len(groups), next.Proxied), true)
 		a.writeJSON(w, http.StatusOK, next.cloudflareDNSSettings)
 	default:
 		a.methodNotAllowed(w, http.MethodGet+", "+http.MethodPut)
@@ -1348,18 +1637,19 @@ func (a *adminServer) handleCloudflareDNSTest(w http.ResponseWriter, r *http.Req
 		ZoneID     string `json:"zone_id"`
 	}
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req)
-	zone, err := a.gateway.cloudflare.TestConnection(r.Context(), req.APIToken, req.RootDomain, req.ZoneID)
+	zone, zones, err := a.gateway.cloudflare.TestConnection(r.Context(), req.APIToken, req.RootDomain, req.ZoneID)
 	if err != nil {
 		a.auditRequest(r, "dns.test", req.RootDomain, err.Error(), false)
 		a.writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	a.auditRequest(r, "dns.test", zone.Name, "zone_id="+zone.ID, true)
+	a.auditRequest(r, "dns.test", zone.Name, fmt.Sprintf("zones=%d primary=%s", len(zones), zone.ID), true)
 	a.writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
 		"zone_id":     zone.ID,
 		"root_domain": zone.Name,
 		"status":      zone.Status,
+		"zones":       zones,
 	})
 }
 

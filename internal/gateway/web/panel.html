@@ -6,8 +6,8 @@
   <meta name="robots" content="noindex,nofollow">
   <title>Refract · 管理控制台</title>
   <link rel="icon" href="/_gateway/avatar">
-  <link rel="stylesheet" href="/_admin/assets/app.css?v=3.3.11">
-  <script defer src="/_admin/assets/panel.js?v=3.3.15"></script>
+  <link rel="stylesheet" href="/_admin/assets/app.css?v=3.4.5">
+  <script defer src="/_admin/assets/panel.js?v=3.4.5"></script>
 </head>
 <body class="panel-page">
   <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -98,7 +98,7 @@
         <button id="update-button" class="sidebar-update-btn" type="button" disabled title="正在检查更新" aria-label="Refract 版本信息">
           <i id="update-icon" data-lucide="package-open" aria-hidden="true"></i>
           <span class="sidebar-update-meta">
-            <span id="current-version">v2.0.0-beta.1</span>
+            <span id="current-version">v2.0.0</span>
             <i id="update-dot" class="update-dot" hidden></i>
           </span>
         </button>
@@ -448,6 +448,74 @@
             </div>
           </section>
 
+          <section class="surface" id="watching-accounts-section">
+            <div class="surface-header">
+              <div class="surface-title">
+                <h2><i data-lucide="users"></i>Emby 账号流量榜</h2>
+                <p>按识别到的 Emby 账号聚合流量、播放时长、设备与活跃 IP，支持按账号一键断开播放</p>
+              </div>
+              <div class="surface-tools">
+                <div class="segmented" id="watching-account-periods" role="tablist" aria-label="统计周期">
+                  <button type="button" data-account-period="24h" aria-selected="false">24 小时</button>
+                  <button class="active" type="button" data-account-period="7d" aria-selected="true">7 天</button>
+                  <button type="button" data-account-period="30d" aria-selected="false">30 天</button>
+                </div>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Emby 账号</th>
+                    <th>活跃并发</th>
+                    <th>历史设备与 IP</th>
+                    <th>最近播放内容</th>
+                    <th class="num-col">消耗流量 / 时长</th>
+                    <th class="actions-col">管控</th>
+                  </tr>
+                </thead>
+                <tbody id="watching-accounts-table"></tbody>
+              </table>
+            </div>
+            <div id="watching-accounts-empty" class="empty-state">
+              <span class="empty-state-icon"><i data-lucide="users"></i></span>
+              <strong>暂无账号级观影统计</strong>
+              <p>当观众通过代理登录或播放 Emby 后，会自动汇总对应账号的用量与并发情况。</p>
+            </div>
+          </section>
+
+          <section class="surface" id="watching-bans-section">
+            <div class="surface-header">
+              <div class="surface-title">
+                <h2><i data-lucide="ban"></i>已封禁 Emby 用户</h2>
+                <p>按「Emby 用户名 + 上游服务器线路」持久拉黑，全网边缘节点实时拦截登录、API 与音视频流</p>
+              </div>
+              <div class="surface-tools">
+                <span id="watching-bans-count" class="badge">0 条封禁</span>
+                <button id="watching-add-ban-btn" class="btn btn-secondary btn-sm" type="button"><i data-lucide="plus"></i><span>手动封禁用户</span></button>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Emby 用户名</th>
+                    <th>封禁服务器线路</th>
+                    <th>封禁原因</th>
+                    <th class="num-col">封禁时间</th>
+                    <th class="actions-col">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="watching-bans-table"></tbody>
+              </table>
+            </div>
+            <div id="watching-bans-empty" class="empty-state">
+              <span class="empty-state-icon"><i data-lucide="shield-check"></i></span>
+              <strong>暂无封禁用户</strong>
+              <p>可在上方「当前正在播放」、账号榜或观影记录中点击「封禁」精确封禁到指定 Emby 服务器。</p>
+            </div>
+          </section>
+
           <section class="surface">
             <div class="surface-header">
               <div class="surface-title">
@@ -466,6 +534,7 @@
                     <th>节点与上游</th>
                     <th class="num-col">进度 / 流量</th>
                     <th class="num-col">最近活跃</th>
+                    <th class="actions-col">管控</th>
                   </tr>
                 </thead>
                 <tbody id="watching-history-table"></tbody>
@@ -757,10 +826,12 @@
               <div class="filter-bar-left">
                 <div class="search-input-wrap">
                   <i data-lucide="search"></i>
-                  <input id="domains-search" type="search" placeholder="搜索域名、备注或部署机器…">
+                  <input id="domains-search" type="search" placeholder="搜索域名、后端 Emby、备注或部署机器…">
                 </div>
                 <div id="domains-filter" class="segmented" role="group" aria-label="按域名状态筛选">
                   <button class="active" type="button" data-domain-filter="all" aria-pressed="true">全部</button>
+                  <button type="button" data-domain-filter="universal" aria-pressed="false">通用反代</button>
+                  <button type="button" data-domain-filter="standard" aria-pressed="false">普通反代</button>
                   <button type="button" data-domain-filter="enabled" aria-pressed="false">运行中</button>
                   <button type="button" data-domain-filter="cf" aria-pressed="false">自动 / 智能解析</button>
                   <button type="button" data-domain-filter="disabled" aria-pressed="false">已停用</button>
@@ -901,8 +972,8 @@
             <section id="settings-axisnow" class="surface">
               <div class="surface-header">
                 <div class="surface-title">
-                  <h2><i data-lucide="waypoints"></i>AxisNow 智能 DNS（分地区 / 分运营商解析）</h2>
-                  <p>对接 AxisNow DNS 路由 API，支持通过免费托管调度域（阿里云三网 / AWS 全球）或自有 DNS 商按地区和电信/联通/移动分别解析不同边缘节点 IP</p>
+                  <h2><i data-lucide="waypoints"></i>AxisNow 智能 DNS（多账户池 · 分地区 / 分运营商解析）</h2>
+                  <p>支持接入多个 AxisNow 账户 API Key（每账户默认 5 个调度域上限），添加域名时自动按剩余配额选择账户并突破单账号限额</p>
                 </div>
                 <div class="surface-tools">
                   <span id="axisnow-dns-status" class="badge"><i data-lucide="waypoints"></i>未启用</span>
@@ -918,40 +989,30 @@
                   <div class="domain-callout is-sky">
                     <i data-lucide="info"></i>
                     <div class="domain-callout-body">
-                      <strong>推荐零迁移玩法：Cloudflare 灰云 CNAME → AxisNow 免费托管调度域（无中断自动切换）</strong>
-                      <span>业务域名留在 Cloudflare 不动 NS（ACME DNS-01 自动续期证书继续生效）。开启智能 DNS 后先推送分地区/分运营商 A 记录至 AxisNow，后台每 15 秒通过多组公网 DNS 确认 AxisNow 调度域名已可解析后，再自动切换 Cloudflare 灰云 CNAME；等待生效期间完全保留原解析不断流。注：AxisNow DNS 路由仅支持 IPv4（A 记录）。</span>
+                      <strong>多账户自动调度 + Cloudflare 无中断灰云 CNAME</strong>
+                      <span>每个免费 AxisNow 账户默认可创建 5 个调度域名；在此添加多个账户 Key 后，系统会在创建新域名或遇到配额上限（100321）时自动切换到有余量的账户，也可在「分流方案」中指定固定账户。注：AxisNow DNS 路由仅支持 IPv4（A 记录）。</span>
                     </div>
                   </div>
 
-                  <div class="form-grid-2">
-                    <div class="field span-full">
-                      <label class="field-label" for="axisnow-dns-token">AxisNow API Token（控制台「设置 › API 令牌」创建，角色选「端点、调度和策略管理员」）</label>
-                      <input id="axisnow-dns-token" type="password" autocomplete="off" maxlength="512" placeholder="留空表示保持已加密保存的 Token">
-                      <span id="axisnow-dns-token-status" class="field-hint">尚未配置 API Token，保存时使用 AES-256-GCM 加密存储</span>
+                  <div class="axisnow-accounts-section">
+                    <div class="axisnow-accounts-head">
+                      <div class="axisnow-accounts-head-left">
+                        <strong>AxisNow 账户池</strong>
+                        <span id="axisnow-pool-summary" class="badge">暂未添加账户</span>
+                        <span id="axisnow-dns-sync-meta" class="field-hint">尚未执行过智能 DNS 同步</span>
+                      </div>
+                      <button id="axisnow-add-account-btn" class="btn btn-primary btn-sm" type="button"><i data-lucide="plus"></i><span>添加 AxisNow 账户</span></button>
                     </div>
-
-                    <div class="field span-full">
-                      <label class="field-label" for="axisnow-provider-select">默认调度域 / DNS 提供商（先点击下方「测试连通」自动拉取）</label>
-                      <select id="axisnow-provider-select">
-                        <option value="">尚未拉取，请先填写 Token 并点击「测试连通」</option>
-                      </select>
-                      <span id="axisnow-provider-hint" class="field-hint">国内三网分流推荐选阿里云托管调度域，海外精细分流推荐选 AWS Route 53 托管调度域。</span>
-                    </div>
-
-                    <div class="field">
-                      <span class="field-label">令牌与租户信息</span>
-                      <span id="axisnow-token-meta" class="field-hint">尚未验证连通</span>
-                    </div>
-                    <div class="field">
-                      <span class="field-label">最近同步状态</span>
-                      <span id="axisnow-dns-sync-meta" class="field-hint">尚未执行过智能 DNS 同步</span>
+                    <div id="axisnow-accounts-list" class="axisnow-accounts-list"></div>
+                    <div id="axisnow-accounts-empty" class="smart-dns-panel" hidden>
+                      <span class="field-hint">尚未配置任何 AxisNow API Token。点击右上角「添加 AxisNow 账户」，填入令牌后将自动验证并拉取可用调度域；一个账户用满 5 个解析额度后可随时继续添加新账户。</span>
                     </div>
                   </div>
 
                   <div class="node-override-section">
                     <div class="failover-section-head">
                       <div class="node-override-head">
-                        <strong>已发现的 AxisNow 调度域与线路字典</strong>
+                        <strong>已汇总的调度域与实时线路字典</strong>
                         <small id="axisnow-meta-status">打开分流方案编辑器时自动从 AxisNow 同步最新地区与运营商线路代码</small>
                       </div>
                       <button id="axisnow-meta-refresh-btn" class="btn btn-secondary btn-sm" type="button"><i data-lucide="refresh-cw"></i><span>刷新线路字典</span></button>
@@ -959,29 +1020,13 @@
                     <div id="axisnow-providers-preview" class="smart-provider-pills"></div>
                   </div>
 
-                  <details class="advanced-fold">
-                    <summary class="advanced-fold-summary">
-                      <i data-lucide="sliders-horizontal"></i>
-                      <span>高级设置（自定义 API 基地址）</span>
-                      <i class="advanced-fold-chevron" data-lucide="chevron-down"></i>
-                    </summary>
-                    <div class="advanced-fold-body">
-                      <div class="field">
-                        <label class="field-label" for="axisnow-api-base">AxisNow Client API 基地址</label>
-                        <input id="axisnow-api-base" type="url" autocomplete="off" maxlength="256" placeholder="https://api.axisnow.io/client/v1">
-                        <span class="field-hint">默认使用官方地址 https://api.axisnow.io/client/v1，无特殊代理需求请保持默认。</span>
-                      </div>
-                    </div>
-                  </details>
-
                   <p id="axisnow-dns-error" class="field-error" role="alert" hidden></p>
                 </div>
                 <div class="form-footer-bar">
                   <div class="surface-tools">
-                    <button id="axisnow-dns-test-btn" class="btn btn-secondary" type="button"><i data-lucide="plug-zap"></i><span>测试连通并拉取调度域</span></button>
                     <button id="axisnow-dns-sync-btn" class="btn btn-secondary" type="button"><i data-lucide="refresh-cw"></i><span>立即全量同步</span></button>
                   </div>
-                  <button id="axisnow-dns-submit" class="btn btn-primary" type="submit"><i data-lucide="save"></i><span>保存智能 DNS 配置</span></button>
+                  <button id="axisnow-dns-submit" class="btn btn-primary" type="submit"><i data-lucide="save"></i><span>保存启用状态</span></button>
                 </div>
               </form>
             </section>
@@ -991,7 +1036,7 @@
               <div class="surface-header">
                 <div class="surface-title">
                   <h2><i data-lucide="cloud"></i>Cloudflare DNS 自动解析与 ACME 证书联动</h2>
-                  <p>负责自动维护 A / AAAA / 灰云 CNAME 记录、主备故障自动切线以及 Let's Encrypt DNS-01 通配符证书自动续期</p>
+                  <p>仅需填写 API Token，自动识别名下所有区域（Zone）并按域名后缀自动匹配，支持 A / AAAA / 灰云 CNAME 与通配符证书续期</p>
                 </div>
                 <div class="surface-tools">
                   <span id="cf-dns-status" class="badge"><i data-lucide="cloud-off"></i>未启用</span>
@@ -1006,17 +1051,9 @@
                 <div class="surface-pad settings-stage">
                   <div class="form-grid-2">
                     <div class="field span-full">
-                      <label class="field-label" for="cf-dns-token">Cloudflare API Token（需 Zone · DNS · Edit 权限）</label>
+                      <label class="field-label" for="cf-dns-token">Cloudflare API Token（需 Zone · Read 与 Zone · DNS · Edit 权限）</label>
                       <input id="cf-dns-token" type="password" autocomplete="off" maxlength="256" placeholder="留空表示保持已加密保存的 Token">
                       <span id="cf-dns-token-status" class="field-hint">尚未配置 API Token，保存时使用 AES-256-GCM 加密存储</span>
-                    </div>
-                    <div class="field">
-                      <label class="field-label" for="cf-dns-root-domain">根域名（Root Domain）</label>
-                      <input id="cf-dns-root-domain" type="text" autocomplete="off" maxlength="253" placeholder="例如：emby.example.com 或 example.com">
-                    </div>
-                    <div class="field">
-                      <label class="field-label" for="cf-dns-zone-id">Zone ID（可选，点击测试连通自动识别）</label>
-                      <input id="cf-dns-zone-id" type="text" autocomplete="off" maxlength="64" placeholder="留空则按根域名自动查询">
                     </div>
                     <div class="field">
                       <label class="field-label" for="cf-dns-ttl">记录 TTL（秒）</label>
@@ -1027,6 +1064,14 @@
                       <span class="field-label">最近同步状态</span>
                       <span id="cf-dns-sync-meta" class="field-hint">尚未执行过 DNS 同步</span>
                     </div>
+                  </div>
+
+                  <div class="smart-dns-panel">
+                    <div class="cf-zones-head">
+                      <strong>已自动识别的 Cloudflare 区域（Zones）</strong>
+                      <span id="cf-zones-meta" class="field-hint">无需填写根域名或 Zone ID，保存或测试连通时自动读取账户下全部可用域名区域</span>
+                    </div>
+                    <div id="cf-zones-list" class="smart-provider-pills"></div>
                   </div>
 
                   <div class="toggle-list">
@@ -1049,7 +1094,7 @@
                       <div class="failover-section-head">
                         <div class="node-override-head">
                           <strong>故障自动切线组</strong>
-                          <small>不使用域名入口时，可单独将指定主机名按优先级指向在线健康节点</small>
+                          <small>不使用域名入口时，可单独将指定主机名按优先级指向在线健康节点（自动匹配对应 Zone）</small>
                         </div>
                         <button id="cf-failover-add-btn" class="btn btn-secondary btn-sm" type="button"><i data-lucide="plus"></i><span>添加切线组</span></button>
                       </div>
@@ -1062,7 +1107,7 @@
                 </div>
                 <div class="form-footer-bar">
                   <div class="surface-tools">
-                    <button id="cf-dns-test-btn" class="btn btn-secondary" type="button"><i data-lucide="plug-zap"></i><span>测试连通</span></button>
+                    <button id="cf-dns-test-btn" class="btn btn-secondary" type="button"><i data-lucide="plug-zap"></i><span>测试连通并识别区域</span></button>
                     <button id="cf-dns-sync-btn" class="btn btn-secondary" type="button"><i data-lucide="refresh-cw"></i><span>立即全量同步</span></button>
                   </div>
                   <button id="cf-dns-submit" class="btn btn-primary" type="submit"><i data-lucide="save"></i><span>保存 Cloudflare 配置</span></button>
@@ -1637,6 +1682,54 @@
                       </div>
                     </details>
 
+                    <div class="toggle-list">
+                      <div class="toggle-list-header">
+                        <span>Emby 封面与外链省流优化</span>
+                        <span id="runtime-image-cache-badge" class="badge">缓存未启用</span>
+                      </div>
+                      <div class="toggle-row">
+                        <div class="toggle-row-copy">
+                          <strong>启用 Emby 海报/封面边缘缓存（仅缓存图片，不缓视频）</strong>
+                          <small>仅缓存 `/Items/.../Images/*` 等媒体墙图片并剥离 Token 参数，不受「禁用上游响应缓存」影响，并下发 ETag / Last-Modified 使节点命中省回源、播放器 304 协商同步省节点下行。</small>
+                        </div>
+                        <label class="switch"><input id="runtime-image-cache-enabled" type="checkbox"><span class="switch-track"></span></label>
+                      </div>
+                    </div>
+
+                    <div class="form-grid-3">
+                      <div class="field">
+                        <label class="field-label" for="runtime-image-cache-mb">封面缓存内存上限</label>
+                        <div class="input-with-unit"><input id="runtime-image-cache-mb" type="number" min="16" max="4096" value="256"><span class="input-unit">MiB</span></div>
+                      </div>
+                      <div class="field">
+                        <label class="field-label" for="runtime-image-cache-ttl-hours">封面缓存有效期</label>
+                        <div class="input-with-unit"><input id="runtime-image-cache-ttl-hours" type="number" min="1" max="168" value="24"><span class="input-unit">小时</span></div>
+                      </div>
+                      <div class="field">
+                        <span class="field-label">全集群封面缓存管理</span>
+                        <button id="runtime-image-cache-purge" class="btn btn-secondary" type="button"><i data-lucide="trash-2"></i><span>清空全部节点封面缓存</span></button>
+                      </div>
+                    </div>
+
+                    <div class="form-grid-2">
+                      <div class="field">
+                        <label class="field-label" for="runtime-redirect-mode">302 外链直连分流策略</label>
+                        <select id="runtime-redirect-mode">
+                          <option value="proxy">全部经代理签名中转（默认，隐藏源站/网盘直链）</option>
+                          <option value="direct_matched">命中下方域名列表时直连 302 放行，其余走代理中转</option>
+                          <option value="direct_all">除下方域名外全部外链 302 直连放行（最省节点流量）</option>
+                        </select>
+                        <span class="field-hint">针对 115 / 阿里云盘 / 夸克 / R2 等 302 媒体直链按域名分流，兼顾直连速率与省流量。</span>
+                      </div>
+                      <div class="field">
+                        <div class="domain-cdn-cidrs-head">
+                          <label class="field-label" for="runtime-redirect-rules">302 分流匹配域名列表</label>
+                          <button id="runtime-redirect-preset-pan" class="waf-player-mini-btn" type="button">+ 填入常见网盘/CDN 域名</button>
+                        </div>
+                        <textarea id="runtime-redirect-rules" class="mono" rows="3" maxlength="4096" placeholder="*.115cdn.net&#10;*.aliyundrive.net&#10;*.quark.cn"></textarea>
+                      </div>
+                    </div>
+
                     <p id="runtime-config-error" class="field-error" role="alert" hidden></p>
                   </div>
                   <div class="form-footer-bar">
@@ -2191,9 +2284,41 @@
           <!-- STEP 1: DOMAIN BASIC INFO -->
           <div id="domain-step-1" class="domain-step-pane">
             <div class="field">
+              <span class="field-label">反代模式</span>
+              <fieldset class="mode-cards compact domain-proxy-mode-cards">
+                <legend class="sr-only">选择反代模式</legend>
+                <label class="mode-card">
+                  <input type="radio" name="domain-proxy-mode" value="universal" checked>
+                  <strong>通用反代</strong>
+                  <small>支持 /https://源站 格式动态反代任意 Emby</small>
+                </label>
+                <label class="mode-card">
+                  <input type="radio" name="domain-proxy-mode" value="standard">
+                  <strong>普通反代</strong>
+                  <small>手动填写固定后端 Emby，客户端直接填本域名连接</small>
+                </label>
+              </fieldset>
+            </div>
+
+            <div class="field">
               <label class="field-label" for="domain-host">对外访问域名<span class="required-mark">*</span></label>
               <input id="domain-host" type="text" maxlength="253" autocomplete="off" required placeholder="例如：play.emby.example.com 或 *.emby.example.com">
               <span class="field-hint">只需填写域名本身，无需带 https:// 或路径；支持泛域名（如 *.example.com）。</span>
+            </div>
+
+            <div id="domain-standard-box" class="domain-standard-panel" hidden>
+              <div class="field">
+                <label class="field-label" for="domain-standard-upstream">后端 Emby 服务器地址<span class="required-mark">*</span></label>
+                <input id="domain-standard-upstream" class="mono" type="url" maxlength="2048" autocomplete="off" placeholder="例如：https://emby.example.com:443 或 http://1.2.3.4:8096">
+                <span class="field-hint">客户端直接填写本域名（443 端口）即可连接，无需拼接 /https://...；自动拦截外部任意源站请求，后端 302 媒体流与正在观看 / 封禁 / WAF / 缓存均正常生效。</span>
+              </div>
+              <div class="toggle-row">
+                <div class="toggle-row-copy">
+                  <strong>忽略源站 HTTPS 证书校验（自签证书）</strong>
+                  <small>后端使用 IP + HTTPS 或自签 / 过期证书时开启；正常域名证书建议保持关闭。</small>
+                </div>
+                <label class="switch"><input id="domain-ov-insecure-tls" type="checkbox"><span class="switch-track"></span></label>
+              </div>
             </div>
 
             <div class="domain-preview-bar" id="domain-preview-bar">
@@ -2528,12 +2653,12 @@
                     <label class="switch"><input id="domain-public-visible" type="checkbox" checked><span class="switch-track"></span></label>
                   </div>
                 </div>
-                <div class="field">
+                <div id="domain-ov-default-upstream-field" class="field">
                   <label class="field-label" for="domain-ov-default-upstream">默认上游服务器（可选）</label>
                   <input id="domain-ov-default-upstream" type="url" maxlength="2048" placeholder="留空表示继承全局默认上游">
                 </div>
                 <div class="form-grid-3">
-                  <div class="field">
+                  <div id="domain-ov-unsigned-field" class="field">
                     <label class="field-label" for="domain-ov-unsigned">通用开放反代</label>
                     <select id="domain-ov-unsigned">
                       <option value="inherit">继承全局</option>
@@ -2573,6 +2698,21 @@
                   <div class="field">
                     <label class="field-label" for="domain-ov-global-conc">本域名总并发上限</label>
                     <input id="domain-ov-global-conc" type="number" min="1" max="4096" placeholder="继承全局">
+                  </div>
+                </div>
+                <div class="form-grid-2">
+                  <div class="field">
+                    <label class="field-label" for="domain-ov-redirect-mode">302 外链分流覆写</label>
+                    <select id="domain-ov-redirect-mode">
+                      <option value="">继承全局策略</option>
+                      <option value="proxy">强制全部经代理签名中转</option>
+                      <option value="direct_matched">命中规则域名时直连 302 放行</option>
+                      <option value="direct_all">除规则外全部外链 302 直连放行</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="domain-ov-redirect-rules">本域名 302 匹配列表</label>
+                    <textarea id="domain-ov-redirect-rules" class="mono" rows="2" maxlength="4096" placeholder="留空继承全局，例如：*.115cdn.net"></textarea>
                   </div>
                 </div>
               </div>
@@ -2694,7 +2834,8 @@
           <div id="waf-sim-bar" class="waf-sim-bar" hidden>
             <input id="waf-sim-host" type="text" placeholder="目标域名 (如 emby.example.com)" value="emby.example.com">
             <input id="waf-sim-ip" type="text" placeholder="测试 IP (如 8.8.8.8)" value="8.8.8.8">
-            <input id="waf-sim-country" type="text" maxlength="2" placeholder="地区 (如 US / CN)" value="US">
+            <input id="waf-sim-country" type="text" maxlength="8" placeholder="国家 (如 CN / US)" value="US">
+            <input id="waf-sim-region" type="text" maxlength="16" placeholder="省份 (如 广东 / 湖南)">
             <input id="waf-sim-path" type="text" placeholder="请求路径 (如 /.env)" value="/.env">
             <input id="waf-sim-ua" type="text" placeholder="UA / 播放器 (如 Infuse)" value="Infuse">
             <button id="waf-sim-run-btn" class="btn btn-primary btn-sm" type="button"><i data-lucide="play"></i><span>运行</span></button>
@@ -2854,7 +2995,13 @@
               <label class="field-label" for="dns-prof-desc">备注说明（可选）</label>
               <input id="dns-prof-desc" type="text" maxlength="200" placeholder="例如：联通走德国 9929，移动走日本 IIJ">
             </div>
-            <div class="field span-full">
+            <div class="field">
+              <label class="field-label" for="dns-prof-account">AxisNow 账户（按配额自动分配或固定）</label>
+              <select id="dns-prof-account">
+                <option value="">自动分配（优先有余量的账户，推荐）</option>
+              </select>
+            </div>
+            <div class="field">
               <label class="field-label" for="dns-prof-provider">AxisNow 调度域 / DNS 提供商</label>
               <select id="dns-prof-provider">
                 <option value="">跟随系统默认调度域</option>
@@ -2892,6 +3039,69 @@
       </form>
     </div>
   </div>
+
+  <!-- ==================== MODAL: AXISNOW ACCOUNT EDITOR ==================== -->
+  <dialog id="axisnow-account-dialog" class="modal modal-sm" aria-labelledby="an-acc-dialog-title">
+    <div class="modal-header">
+      <span class="modal-icon" aria-hidden="true"><i data-lucide="key-round"></i></span>
+      <div class="modal-header-copy">
+        <h2 id="an-acc-dialog-title">添加 AxisNow 账户</h2>
+        <p id="an-acc-dialog-subtitle">填入 API Token 后将自动验证连通并拉取可用调度域与当前已用配额</p>
+      </div>
+      <button id="an-acc-close" class="icon-btn" type="button" aria-label="关闭" title="关闭"><i data-lucide="x"></i></button>
+    </div>
+    <form id="axisnow-account-form" novalidate>
+      <div class="modal-body">
+        <div class="form-grid-2">
+          <div class="field">
+            <label class="field-label" for="an-acc-name">账户名称 / 备注</label>
+            <input id="an-acc-name" type="text" maxlength="48" placeholder="例如：主号、小号 B（Gmail）">
+          </div>
+          <div class="field">
+            <label class="field-label" for="an-acc-max">单账户调度域上限</label>
+            <input id="an-acc-max" type="number" min="1" max="500" value="5">
+            <span class="field-hint">免费账号默认 5 个；达到上限后自动溢流至其他可用账户。</span>
+          </div>
+          <div class="field span-full">
+            <label class="field-label" for="an-acc-token">AxisNow API Token（角色选「端点、调度和策略管理员」）</label>
+            <input id="an-acc-token" type="password" autocomplete="off" maxlength="512" placeholder="输入 AxisNow API 令牌">
+            <span id="an-acc-token-hint" class="field-hint">保存时使用 AES-256-GCM 加密存储</span>
+          </div>
+          <div id="an-acc-provider-wrap" class="field span-full" hidden>
+            <label class="field-label" for="an-acc-provider">此账户默认调度域 / DNS 提供商</label>
+            <select id="an-acc-provider"></select>
+          </div>
+        </div>
+
+        <div class="toggle-row smart-dns-toggle-row">
+          <div class="toggle-row-copy">
+            <strong>启用此账户参与智能调度</strong>
+            <small>停用后不再向该账户自动分配新域名，已绑定域名仍可在恢复启用后继续同步。</small>
+          </div>
+          <label class="switch"><input id="an-acc-enabled" type="checkbox" checked><span class="switch-track"></span></label>
+        </div>
+
+        <details id="an-acc-adv-fold" class="advanced-fold">
+          <summary class="advanced-fold-summary">
+            <i data-lucide="sliders-horizontal"></i>
+            <span>高级设置（自定义 API 基地址）</span>
+            <i class="advanced-fold-chevron" data-lucide="chevron-down"></i>
+          </summary>
+          <div class="advanced-fold-body">
+            <div class="field">
+              <label class="field-label" for="an-acc-api-base">AxisNow Client API 基地址</label>
+              <input id="an-acc-api-base" type="url" autocomplete="off" maxlength="256" placeholder="https://api.axisnow.io/client/v1">
+            </div>
+          </div>
+        </details>
+        <p id="an-acc-error" class="field-error" role="alert" hidden></p>
+      </div>
+      <div class="modal-footer">
+        <button id="an-acc-cancel" class="btn btn-ghost" type="button">取消</button>
+        <button id="an-acc-submit" class="btn btn-primary" type="submit"><i data-lucide="check"></i><span>验证并保存账户</span></button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- ==================== MODAL: BIND DOMAINS TO SMART DNS PROFILE ==================== -->
   <dialog id="dns-bind-dialog" class="modal modal-sm" aria-labelledby="dns-bind-title">
@@ -3019,6 +3229,53 @@
       <a id="release-page-link" class="btn btn-secondary" href="https://github.com/T-Matrix/Refract/releases" target="_blank" rel="noreferrer"><i data-lucide="external-link"></i><span>查看 Release</span></a>
       <button id="version-update-button" class="btn btn-primary" type="button" hidden><i data-lucide="circle-arrow-up"></i><span>立即更新</span></button>
     </div>
+  </dialog>
+
+  <!-- ==================== MODAL: BAN EMBY USER ==================== -->
+  <dialog id="ban-user-dialog" class="modal modal-sm" aria-labelledby="ban-user-title">
+    <form id="ban-user-form" method="dialog">
+      <div class="modal-header">
+        <span class="modal-icon" aria-hidden="true"><i data-lucide="ban"></i></span>
+        <div class="modal-header-copy">
+          <h2 id="ban-user-title">封禁 Emby 用户</h2>
+          <p class="cell-secondary">将立即踢出其在线流并拦截后续登录与播放请求</p>
+        </div>
+        <button id="ban-dialog-close" class="icon-btn" type="button" aria-label="关闭"><i data-lucide="x"></i></button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <label class="field-label" for="ban-user-name">Emby 用户名</label>
+          <input id="ban-user-name" type="text" maxlength="80" required placeholder="输入识别到的 Emby 用户名">
+        </div>
+        <div class="field">
+          <span class="field-label">生效范围</span>
+          <div class="ban-scope-group">
+            <label class="ban-scope-opt">
+              <input type="radio" name="ban-scope" value="server" checked>
+              <span>仅指定服务器线路</span>
+            </label>
+            <label class="ban-scope-opt">
+              <input type="radio" name="ban-scope" value="global">
+              <span>全部服务器 (*)</span>
+            </label>
+          </div>
+        </div>
+        <div class="field" id="ban-host-field">
+          <label class="field-label" for="ban-upstream-host">目标 Emby 服务器域名</label>
+          <input id="ban-upstream-host" class="mono" type="text" maxlength="200" placeholder="例如 emby.example.com 或 emby.example.com:8096">
+          <span id="ban-server-hint" class="field-hint">仅阻止该用户名访问此上游服务器，不影响其在其他服的播放。</span>
+        </div>
+        <div class="field">
+          <label class="field-label" for="ban-reason">备注 / 封禁原因（可选）</label>
+          <input id="ban-reason" type="text" maxlength="200" placeholder="如：恶意共享账号、高频滥用等">
+        </div>
+        <p id="ban-form-error" class="field-error" role="alert" hidden></p>
+      </div>
+      <div class="modal-footer">
+        <button id="ban-dialog-cancel" class="btn btn-secondary" type="button">取消</button>
+        <button id="ban-dialog-submit" class="btn btn-danger" type="submit"><i data-lucide="ban"></i><span>确认封禁</span></button>
+      </div>
+    </form>
   </dialog>
 
   <!-- ==================== MODAL: CONFIRMATION ==================== -->

@@ -77,18 +77,19 @@ type geographySnapshot struct {
 }
 
 type geoTracker struct {
-	store     *telemetryStore
-	lookupURL string
-	interval  time.Duration
-	client    *http.Client
-	stats     chan clientGeoEvent
-	lookups   chan string
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wait      sync.WaitGroup
-	queueMu   sync.Mutex
-	queued    map[string]struct{}
-	closeOnce sync.Once
+	store      *telemetryStore
+	lookupURL  string
+	interval   time.Duration
+	client     *http.Client
+	stats      chan clientGeoEvent
+	lookups    chan string
+	ctx        context.Context
+	cancel     context.CancelFunc
+	wait       sync.WaitGroup
+	queueMu    sync.Mutex
+	queued     map[string]struct{}
+	onGeoSaved func(ip string, loc geoLocation)
+	closeOnce  sync.Once
 }
 
 func newGeoTracker(store *telemetryStore, cfg Config) *geoTracker {
@@ -243,6 +244,9 @@ func (g *geoTracker) resolve(ip string) {
 		location = geoLocation{LookedUp: time.Now().Unix()}
 	}
 	_ = g.store.saveGeo(g.ctx, ip, location)
+	if location.CountryCode != "" && g.onGeoSaved != nil {
+		g.onGeoSaved(ip, location)
+	}
 }
 
 type flexibleFloat float64
@@ -329,36 +333,96 @@ func publicClientIP(raw string) (string, bool) {
 	return ip.String(), true
 }
 
-func normalizeChinaRegion(raw string) string {
-	value := strings.ToLower(strings.TrimSpace(raw))
-	compact := strings.NewReplacer(" ", "", "-", "", "_", "", "province", "", "sheng", "").Replace(value)
-	regions := []struct {
-		name string
-		keys []string
-	}{
-		{"北京", []string{"北京", "beijing"}}, {"天津", []string{"天津", "tianjin"}},
-		{"河北", []string{"河北", "hebei"}}, {"山西", []string{"山西", "shanxi"}},
-		{"内蒙古", []string{"内蒙古", "innermongolia", "neimenggu"}}, {"辽宁", []string{"辽宁", "liaoning"}},
-		{"吉林", []string{"吉林", "jilin"}}, {"黑龙江", []string{"黑龙江", "heilongjiang"}},
-		{"上海", []string{"上海", "shanghai"}}, {"江苏", []string{"江苏", "jiangsu"}},
-		{"浙江", []string{"浙江", "zhejiang"}}, {"安徽", []string{"安徽", "anhui"}},
-		{"福建", []string{"福建", "fujian"}}, {"江西", []string{"江西", "jiangxi"}},
-		{"山东", []string{"山东", "shandong"}}, {"河南", []string{"河南", "henan"}},
-		{"湖北", []string{"湖北", "hubei"}}, {"湖南", []string{"湖南", "hunan"}},
-		{"广东", []string{"广东", "guangdong"}}, {"广西", []string{"广西", "guangxi"}},
-		{"海南", []string{"海南", "hainan"}}, {"重庆", []string{"重庆", "chongqing"}},
-		{"四川", []string{"四川", "sichuan"}}, {"贵州", []string{"贵州", "guizhou"}},
-		{"云南", []string{"云南", "yunnan"}}, {"西藏", []string{"西藏", "tibet", "xizang"}},
-		{"陕西", []string{"陕西", "shaanxi"}}, {"甘肃", []string{"甘肃", "gansu"}},
-		{"青海", []string{"青海", "qinghai"}}, {"宁夏", []string{"宁夏", "ningxia"}},
-		{"新疆", []string{"新疆", "xinjiang"}},
+var chinaProvinceCatalog = []struct {
+	name string
+	code string
+	keys []string
+}{
+	{"北京", "BJ", []string{"北京", "beijing"}},
+	{"天津", "TJ", []string{"天津", "tianjin"}},
+	{"河北", "HE", []string{"河北", "hebei"}},
+	{"山西", "SX", []string{"山西", "shanxi"}},
+	{"内蒙古", "NM", []string{"内蒙古", "innermongolia", "neimenggu", "neimongol"}},
+	{"辽宁", "LN", []string{"辽宁", "liaoning"}},
+	{"吉林", "JL", []string{"吉林", "jilin"}},
+	{"黑龙江", "HL", []string{"黑龙江", "heilongjiang"}},
+	{"上海", "SH", []string{"上海", "shanghai"}},
+	{"江苏", "JS", []string{"江苏", "jiangsu"}},
+	{"浙江", "ZJ", []string{"浙江", "zhejiang"}},
+	{"安徽", "AH", []string{"安徽", "anhui"}},
+	{"福建", "FJ", []string{"福建", "fujian"}},
+	{"江西", "JX", []string{"江西", "jiangxi"}},
+	{"山东", "SD", []string{"山东", "shandong"}},
+	{"河南", "HA", []string{"河南", "henan"}},
+	{"湖北", "HB", []string{"湖北", "hubei"}},
+	{"湖南", "HN", []string{"湖南", "hunan"}},
+	{"广东", "GD", []string{"广东", "guangdong"}},
+	{"广西", "GX", []string{"广西", "guangxi"}},
+	{"海南", "HI", []string{"海南", "hainan"}},
+	{"重庆", "CQ", []string{"重庆", "chongqing"}},
+	{"四川", "SC", []string{"四川", "sichuan"}},
+	{"贵州", "GZ", []string{"贵州", "guizhou"}},
+	{"云南", "YN", []string{"云南", "yunnan"}},
+	{"西藏", "XZ", []string{"西藏", "tibet", "xizang"}},
+	{"陕西", "SN", []string{"陕西", "shaanxi"}},
+	{"甘肃", "GS", []string{"甘肃", "gansu"}},
+	{"青海", "QH", []string{"青海", "qinghai"}},
+	{"宁夏", "NX", []string{"宁夏", "ningxia"}},
+	{"新疆", "XJ", []string{"新疆", "xinjiang"}},
+}
+
+func normalizeChinaProvinceLookup(raw string, allowSubstring bool) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
 	}
-	for _, region := range regions {
-		for _, key := range region.keys {
-			if strings.Contains(compact, key) {
-				return region.name
+	upper := strings.ToUpper(trimmed)
+	if strings.HasPrefix(upper, "CN-") {
+		code := strings.TrimPrefix(upper, "CN-")
+		for _, p := range chinaProvinceCatalog {
+			if p.code == code {
+				return p.name, true
 			}
 		}
+	}
+	compact := strings.NewReplacer(
+		" ", "", "-", "", "_", "",
+		"province", "", "sheng", "", "municipality", "", "autonomousregion", "",
+		"特别行政区", "", "维吾尔自治区", "", "回族自治区", "", "壮族自治区", "",
+		"自治区", "", "省", "", "市", "",
+	).Replace(strings.ToLower(trimmed))
+	if compact == "" {
+		return "", false
+	}
+	for _, p := range chinaProvinceCatalog {
+		if compact == strings.ToLower(p.code) {
+			return p.name, true
+		}
+		for _, key := range p.keys {
+			if compact == key {
+				return p.name, true
+			}
+		}
+	}
+	if allowSubstring {
+		for _, p := range chinaProvinceCatalog {
+			for _, key := range p.keys {
+				if strings.Contains(compact, key) {
+					return p.name, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func normalizeChinaProvinceStrict(raw string) (string, bool) {
+	return normalizeChinaProvinceLookup(raw, false)
+}
+
+func normalizeChinaRegion(raw string) string {
+	if name, ok := normalizeChinaProvinceLookup(raw, true); ok {
+		return name
 	}
 	return strings.TrimSpace(raw)
 }

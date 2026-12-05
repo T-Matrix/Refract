@@ -346,7 +346,7 @@ func (s *telemetryStore) LoadTelegramAlerts(ctx context.Context) telegramAlertSe
 	if err != nil || strings.TrimSpace(raw) == "" {
 		return defaultTelegramAlertSettings()
 	}
-	var loaded telegramAlertSettings
+	loaded := defaultTelegramAlertSettings()
 	if err := json.Unmarshal([]byte(raw), &loaded); err != nil {
 		return defaultTelegramAlertSettings()
 	}

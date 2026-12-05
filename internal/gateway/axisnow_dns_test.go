@@ -880,3 +880,263 @@ func TestAxisNowReconcileOrphanedRoutingDomainsCascadeAndMultiControllerSafe(t *
 		t.Fatalf("expected active, foreign-controller, and unmanaged domains preserved: active=%v other=%v unmanaged=%v", hasActive, hasOtherCtrl, hasUnmanaged)
 	}
 }
+
+func TestAxisNowMultiAccountQuotaOverflowAndIsolation(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	acc1Domains := map[string]axisnowRemoteRoutingDomain{}
+	acc2Domains := map[string]axisnowRemoteRoutingDomain{}
+	acc1QuotaReached := false
+	acc1Hits := 0
+	acc2Hits := 0
+	seq := 0
+
+	serveAccount := func(w http.ResponseWriter, r *http.Request, accNum int, domainsMap map[string]axisnowRemoteRoutingDomain, provUUID, zoneUUID, zoneDomain string) {
+		switch {
+		case r.URL.Path == "/api_tokens_verifications" && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"result": axisnowTokenVerification{
+					UUID: fmt.Sprintf("tok-%d", accNum), TenantUUID: fmt.Sprintf("ten-%d", accNum), Name: fmt.Sprintf("Account-%d", accNum),
+				},
+			})
+		case r.URL.Path == "/system_dns_providers" && r.Method == http.MethodPost:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"result": []map[string]any{{
+					"uuid": provUUID, "name": "阿里云托管调度域", "type": "alibaba-cloud", "source": "platform",
+					"zones": []map[string]any{{
+						"uuid": zoneUUID, "name": zoneDomain, "zone": zoneDomain,
+						"conf": map[string]any{"zone_id": "z", "zone": zoneDomain, "plan": "free"},
+					}},
+				}},
+			})
+		case r.URL.Path == "/dns_providers" && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": []any{}})
+		case r.URL.Path == "/dns_routing_domains/filter" && r.Method == http.MethodPost:
+			list := make([]axisnowRemoteRoutingDomain, 0, len(domainsMap))
+			for _, d := range domainsMap {
+				list = append(list, d)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": list})
+		case r.URL.Path == "/dns_routing_domains" && r.Method == http.MethodPost:
+			if accNum == 1 && acc1QuotaReached {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success": false,
+					"errors":  []axisnowAPIError{{Code: 100321, Message: "routing domain quota limit exceeded"}},
+				})
+				return
+			}
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			seq++
+			id := fmt.Sprintf("rd-%d-%d", accNum, seq)
+			desc, _ := req["description"].(string)
+			dom := axisnowRemoteRoutingDomain{
+				UUID: id, Name: req["name"].(string), Description: desc, Domain: req["domain"].(string),
+				DNSProviderID: req["dns_provider_uuid"].(string), ProviderSource: req["provider_source"].(string),
+				ProviderType: "alibaba-cloud", Status: "active",
+			}
+			if z, ok := req["dns_zone_uuid"].(string); ok {
+				dom.DNSZoneID = z
+			}
+			domainsMap[id] = dom
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": dom})
+		case strings.HasPrefix(r.URL.Path, "/dns_routing_domains/") && r.Method == http.MethodGet:
+			id := strings.TrimPrefix(r.URL.Path, "/dns_routing_domains/")
+			dom, ok := domainsMap[id]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "errors": []axisnowAPIError{{Code: 404, Message: "not found"}}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": dom})
+		case strings.HasPrefix(r.URL.Path, "/dns_routing_domains/") && r.Method == http.MethodDelete:
+			id := strings.TrimPrefix(r.URL.Path, "/dns_routing_domains/")
+			delete(domainsMap, id)
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		case r.URL.Path == "/dns_routing_rules/filter" && r.Method == http.MethodPost:
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": []any{}})
+		case r.URL.Path == "/dns_routing_rules" && r.Method == http.MethodPost:
+			var req axisnowRemoteRulePayload
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			seq++
+			ent := axisnowRemoteRuleEntity{
+				UUID: fmt.Sprintf("rule-%d-%d", accNum, seq), Domain: req.Domain, Type: req.Type, GeoISP: req.GeoISP,
+				Name: req.Name, Description: req.Description, DNSDomainUUID: req.DNSDomainUUID,
+				Action: req.Action, Status: req.Status, AutoPauseOnEmpty: req.AutoPauseOnEmpty,
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": ent})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}
+
+	anServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Header.Get("Authorization") {
+		case "Bearer tok-a1":
+			acc1Hits++
+			serveAccount(w, r, 1, acc1Domains, "prov-a1", "zone-a1", "alidns-2.com")
+		case "Bearer tok-a2":
+			acc2Hits++
+			serveAccount(w, r, 2, acc2Domains, "prov-a2", "zone-a2", "alidns-2.com")
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer anServer.Close()
+
+	gw := newControllerTestGateway(t)
+	gw.axisnow.apiBase = anServer.URL
+	ctx := context.Background()
+	admin := gw.admin
+	now := time.Now()
+
+	// 1. Legacy single-token auto-migration check
+	encLegacy, _ := gw.axisnow.cipher.Encrypt("legacy-tok")
+	_ = gw.telemetry.SaveAxisNowDNS(ctx, axisnowDNSStored{
+		axisnowDNSSettings: axisnowDNSSettings{Enabled: true, TokenName: "LegacyAcc"},
+		EncryptedToken:     encLegacy,
+	})
+	migrated := gw.telemetry.LoadAxisNowDNS(ctx)
+	if len(migrated.Accounts) != 1 || migrated.Accounts[0].ID != axisnowDefaultAccountID || migrated.Accounts[0].MaxRoutingDomains != 5 {
+		t.Fatalf("expected legacy auto-migration into an_default with quota 5, got %+v", migrated.Accounts)
+	}
+	// Reset accounts cleanly before Admin API pool test
+	_ = gw.telemetry.SaveAxisNowDNS(ctx, defaultAxisNowDNSStored())
+
+	// 2. Add Account 1 (max 1) and Account 2 (max 5) via Admin API
+	addAccount := func(name, token string, max int) axisnowAccount {
+		body := fmt.Sprintf(`{"name":%q,"token":%q,"max_routing_domains":%d}`, name, token, max)
+		req := httptest.NewRequest(http.MethodPost, "/_admin/api/axisnow-dns/accounts", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "https://panel.test")
+		req.Host = "panel.test"
+		rec := httptest.NewRecorder()
+		admin.handleAxisNowDNSAccounts(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("add account %s failed: code=%d body=%s", name, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			OK      bool           `json:"ok"`
+			Account axisnowAccount `json:"account"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode add account: %v", err)
+		}
+		return out.Account
+	}
+	acc1 := addAccount("主号 A", "tok-a1", 1)
+	acc2 := addAccount("副号 B", "tok-a2", 5)
+
+	nodeA, enrA, _ := gw.telemetry.CreateEdgeNode(ctx, edgeNodeRecord{Name: "Node1", ManualIPv4: "203.0.113.11"})
+	nodeA, _, _ = gw.telemetry.CompleteEdgeNodeEnrollment(ctx, enrA, "1.0", "linux/amd64", "us")
+	_ = gw.telemetry.RecordEdgeNodeHeartbeat(ctx, nodeA.ID, 1, "s", "1.0", "linux/amd64", "us", "", "", "", now.Unix())
+
+	smartBase := func() *edgeDomainSmartDNS {
+		return &edgeDomainSmartDNS{
+			ProviderSource: "platform",
+			ProviderType:   "alibaba-cloud",
+			ZoneName:       "alidns-2.com",
+			Lines:          []smartDNSLineRule{{GeoISP: "default", Label: "默认", NodeIDs: []string{nodeA.ID}, ElectionStrategy: "priority_order", IPQuantity: 1, Enabled: true}},
+		}
+	}
+
+	// Domain 1 -> allocates to Account 1 (under quota 0 < 1)
+	dom1, _ := gw.telemetry.CreateEdgeDomain(ctx, edgeDomainRecord{
+		Domain: "d1.example.test", Name: "D1", Enabled: true, NodeIDs: []string{nodeA.ID},
+		DNSMode: domainDNSAxisNowSmart, SmartDNS: smartBase(),
+	})
+	if err := gw.axisnow.SyncEdgeDomainSmartDNS(ctx, dom1, now); err != nil {
+		t.Fatalf("sync dom1: %v", err)
+	}
+	dom1, _ = gw.telemetry.GetEdgeDomain(ctx, dom1.ID)
+	if dom1.SmartDNS == nil || dom1.SmartDNS.AccountID != acc1.ID || dom1.SmartDNS.ProviderUUID != "prov-a1" {
+		t.Fatalf("expected dom1 on Account 1 (prov-a1), got %+v", dom1.SmartDNS)
+	}
+
+	// Domain 2 -> Account 1 has 1/1 used, auto-overflows to Account 2 with provider remapped to prov-a2!
+	dom2, _ := gw.telemetry.CreateEdgeDomain(ctx, edgeDomainRecord{
+		Domain: "d2.example.test", Name: "D2", Enabled: true, NodeIDs: []string{nodeA.ID},
+		DNSMode: domainDNSAxisNowSmart, SmartDNS: smartBase(),
+	})
+	if err := gw.axisnow.SyncEdgeDomainSmartDNS(ctx, dom2, now); err != nil {
+		t.Fatalf("sync dom2: %v", err)
+	}
+	dom2, _ = gw.telemetry.GetEdgeDomain(ctx, dom2.ID)
+	if dom2.SmartDNS == nil || dom2.SmartDNS.AccountID != acc2.ID || dom2.SmartDNS.ProviderUUID != "prov-a2" {
+		t.Fatalf("expected dom2 overflow to Account 2 (prov-a2), got %+v", dom2.SmartDNS)
+	}
+
+	// 3. Raise Account 1's configured cap to 5, but simulate runtime 100321 quota error from AxisNow API on Account 1 -> must fail over to Account 2!
+	updReq := httptest.NewRequest(http.MethodPut, "/_admin/api/axisnow-dns/accounts/"+acc1.ID, strings.NewReader(`{"max_routing_domains":5}`))
+	updReq.Header.Set("Content-Type", "application/json")
+	updReq.Header.Set("Origin", "https://panel.test")
+	updReq.Host = "panel.test"
+	updRec := httptest.NewRecorder()
+	admin.handleAxisNowDNSAccountItem(updRec, updReq)
+	if updRec.Code != http.StatusOK {
+		t.Fatalf("PUT account quota failed: %d %s", updRec.Code, updRec.Body.String())
+	}
+	mu.Lock()
+	acc1QuotaReached = true
+	mu.Unlock()
+	dom3, _ := gw.telemetry.CreateEdgeDomain(ctx, edgeDomainRecord{
+		Domain: "d3.example.test", Name: "D3", Enabled: true, NodeIDs: []string{nodeA.ID},
+		DNSMode: domainDNSAxisNowSmart, SmartDNS: smartBase(),
+	})
+	if err := gw.axisnow.SyncEdgeDomainSmartDNS(ctx, dom3, now); err != nil {
+		t.Fatalf("sync dom3 (runtime 100321 failover): %v", err)
+	}
+	dom3, _ = gw.telemetry.GetEdgeDomain(ctx, dom3.ID)
+	if dom3.SmartDNS == nil || dom3.SmartDNS.AccountID != acc2.ID {
+		t.Fatalf("expected dom3 runtime 100321 failover to Account 2, got %+v", dom3.SmartDNS)
+	}
+
+	// 4. Deleting Account 2 while bound must return 409 Conflict
+	delReq := httptest.NewRequest(http.MethodDelete, "/_admin/api/axisnow-dns/accounts/"+acc2.ID, nil)
+	delReq.Header.Set("Origin", "https://panel.test")
+	delReq.Host = "panel.test"
+	delRec := httptest.NewRecorder()
+	admin.handleAxisNowDNSAccountItem(delRec, delReq)
+	if delRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict deleting bound Account 2, got %d %s", delRec.Code, delRec.Body.String())
+	}
+
+	// 5. Delete dom2 -> cleans up Account 2 routing domain; then switch dom3's previous orphan onto Account 2 (domain still in DB as manual) -> ReconcileOrphanedRoutingDomains sweeps Account 2 properly
+	gw.axisnow.DeleteEdgeDomainSmartDNS(ctx, dom2)
+	dom2Manual := dom2
+	dom2Manual.DNSMode = domainDNSManual
+	dom2Manual.SmartDNS = nil
+	_, _ = gw.telemetry.UpdateEdgeDomain(ctx, dom2.ID, dom2Manual)
+	mu.Lock()
+	acc2OrphanCheck := len(acc2Domains)
+	acc2Domains["rd-orphan-a2"] = axisnowRemoteRoutingDomain{
+		UUID: "rd-orphan-a2", Domain: "orphan.alidns-2.com", ProviderSource: "platform", DNSProviderID: "prov-a2", DNSZoneID: "zone-a2",
+		Description: fmt.Sprintf("%s [%s] (d2.example.test)", axisnowManagedDescPrefix, dom2.ID), Status: "active",
+	}
+	mu.Unlock()
+	if acc2OrphanCheck != 1 {
+		t.Fatalf("expected DeleteEdgeDomainSmartDNS to delete dom2 on Account 2 (leaving dom3), got count=%d", acc2OrphanCheck)
+	}
+	if swept := gw.axisnow.ReconcileOrphanedRoutingDomains(ctx, now, true); swept != 1 {
+		t.Fatalf("expected multi-account sweep to reclaim 1 orphan on Account 2, got %d", swept)
+	}
+	// Clean dom2 & dom3 and delete Account 2 cleanly
+	_ = gw.telemetry.DeleteEdgeDomain(ctx, dom2.ID)
+	gw.axisnow.DeleteEdgeDomainSmartDNS(ctx, dom3)
+	_ = gw.telemetry.DeleteEdgeDomain(ctx, dom3.ID)
+	delReq2 := httptest.NewRequest(http.MethodDelete, "/_admin/api/axisnow-dns/accounts/"+acc2.ID, nil)
+	delReq2.Header.Set("Origin", "https://panel.test")
+	delReq2.Host = "panel.test"
+	delRec2 := httptest.NewRecorder()
+	admin.handleAxisNowDNSAccountItem(delRec2, delReq2)
+	if delRec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK deleting unbound Account 2, got %d %s", delRec2.Code, delRec2.Body.String())
+	}
+}

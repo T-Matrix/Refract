@@ -359,15 +359,7 @@ func (a *agentClient) PendingQuotaDelta(ruleID int64) int64 {
 	return v
 }
 
-func (a *agentClient) ensureEnrolled(ctx context.Context) error {
-	if a.hasCredentials() {
-		return nil
-	}
-	a.enrollMu.Lock()
-	defer a.enrollMu.Unlock()
-	if a.hasCredentials() {
-		return nil
-	}
+func (a *agentClient) performEnroll(ctx context.Context) error {
 	a.mu.RLock()
 	ctrlURL := a.controllerURL
 	a.mu.RUnlock()
@@ -410,12 +402,25 @@ func (a *agentClient) ensureEnrolled(ctx context.Context) error {
 	a.nodeID = enrolled.NodeID
 	a.nodeName = enrolled.NodeName
 	a.agentSecret = enrolled.AgentSecret
+	a.appliedSHA256 = ""
 	a.mu.Unlock()
 	if err := a.persistState(); err != nil {
 		log.Printf("agent persist credentials failed: %v", err)
 	}
 	log.Printf("agent enrolled successfully node=%s (%s)", enrolled.NodeID, enrolled.NodeName)
 	return nil
+}
+
+func (a *agentClient) ensureEnrolled(ctx context.Context) error {
+	if a.hasCredentials() {
+		return nil
+	}
+	a.enrollMu.Lock()
+	defer a.enrollMu.Unlock()
+	if a.hasCredentials() {
+		return nil
+	}
+	return a.performEnroll(ctx)
 }
 
 func (a *agentClient) recoverUnauthorized(ctx context.Context) bool {
@@ -434,10 +439,11 @@ func (a *agentClient) recoverUnauthorized(ctx context.Context) bool {
 		return false
 	}
 	a.lastReenrollAt = time.Now()
-	a.agentSecret = ""
-	a.appliedSHA256 = ""
 	a.mu.Unlock()
-	if err := a.ensureEnrolled(ctx); err != nil {
+	// Keep existing agentSecret intact unless re-enrollment succeeds, avoiding permanent lockout on transient 401/single-use tokens.
+	a.enrollMu.Lock()
+	defer a.enrollMu.Unlock()
+	if err := a.performEnroll(ctx); err != nil {
 		log.Printf("agent 401 re-enrollment failed: %v", err)
 		return false
 	}
@@ -479,22 +485,44 @@ func (a *agentClient) syncConfig(ctx context.Context) error {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("config sync status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
-	var bundle agentConfigBundle
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&bundle); err != nil {
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
+	if err != nil {
 		return err
 	}
-	return a.applyBundle(bundle, true)
+	if len(rawBody) > 2<<20 {
+		return errors.New("config bundle exceeds size limit")
+	}
+	wireVerified := false
+	if wireSHA := strings.TrimSpace(resp.Header.Get("X-Refract-Config-SHA256")); wireSHA != "" {
+		sum := sha256.Sum256(rawBody)
+		actualWire := hex.EncodeToString(sum[:])
+		if !strings.EqualFold(actualWire, wireSHA) {
+			return fmt.Errorf("config bundle wire digest mismatch got=%s want=%s", actualWire, wireSHA)
+		}
+		wireVerified = true
+	}
+	var bundle agentConfigBundle
+	if err := json.Unmarshal(rawBody, &bundle); err != nil {
+		return err
+	}
+	return a.applyBundleInternal(bundle, true, wireVerified)
 }
 
 func (a *agentClient) applyBundle(bundle agentConfigBundle, persist bool) error {
+	return a.applyBundleInternal(bundle, persist, false)
+}
+
+func (a *agentClient) applyBundleInternal(bundle agentConfigBundle, persist bool, wireVerified bool) error {
 	computed, err := computeAgentConfigSHA256(bundle.agentConfigPayload)
 	if err != nil {
 		return err
 	}
-	if persist && bundle.SHA256 != "" && computed != bundle.SHA256 {
+	if !wireVerified && persist && bundle.SHA256 != "" && computed != bundle.SHA256 {
 		return fmt.Errorf("config bundle digest mismatch got=%s want=%s", computed, bundle.SHA256)
 	}
-	bundle.SHA256 = computed
+	if bundle.SHA256 == "" {
+		bundle.SHA256 = computed
+	}
 
 	merged, _, err := applyRuntimeSettings(a.gateway.cfg, bundle.Runtime)
 	if err != nil {
@@ -553,8 +581,21 @@ func (a *agentClient) applyBundle(bundle agentConfigBundle, persist bool) error 
 		empty := map[string]string{}
 		a.gateway.ipCountries.Store(&empty)
 	}
+	if len(bundle.IPRegions) > 0 {
+		copied := make(map[string]string, len(bundle.IPRegions))
+		for ip, reg := range bundle.IPRegions {
+			copied[ip] = reg
+		}
+		a.gateway.ipRegions.Store(&copied)
+	} else {
+		empty := map[string]string{}
+		a.gateway.ipRegions.Store(&empty)
+	}
 	if a.gateway.quota != nil {
 		a.gateway.quota.Sync(policy)
+	}
+	if a.gateway.playback != nil {
+		a.gateway.playback.SetUserBans(bundle.PlaybackUserBans)
 	}
 	a.gateway.policy.Store(policy)
 	a.gateway.connections.CancelDisallowedPlayers(&policy.PlayerPolicy)
@@ -588,6 +629,10 @@ func (a *agentClient) handleCommand(event agentSSEEvent) {
 		a.gateway.terminatePlaybackSession(event.SessionKey, event.FlowID)
 	case "cancel_all":
 		a.gateway.connections.CancelAll()
+	case "purge_image_cache":
+		if a.gateway.imageCache != nil {
+			a.gateway.imageCache.Purge()
+		}
 	case "upgrade":
 		if a.ctx.Err() == nil {
 			a.wg.Add(1)
@@ -899,6 +944,23 @@ func (a *agentClient) streamSSE() error {
 	return scanner.Err()
 }
 
+func agentHeartbeatBackoff(failures int) time.Duration {
+	switch {
+	case failures <= 0:
+		return 0
+	case failures == 1:
+		return 2 * time.Second
+	case failures == 2:
+		return 5 * time.Second
+	case failures == 3:
+		return 10 * time.Second
+	case failures == 4:
+		return 20 * time.Second
+	default:
+		return 30 * time.Second
+	}
+}
+
 func (a *agentClient) runHeartbeatLoop() {
 	defer a.wg.Done()
 	fastInterval := 2 * time.Second
@@ -908,6 +970,8 @@ func (a *agentClient) runHeartbeatLoop() {
 	ticker := time.NewTicker(fastInterval)
 	defer ticker.Stop()
 	var lastSent time.Time
+	consecutiveFailures := 0
+	var nextRetryAt time.Time
 	for {
 		select {
 		case <-a.ctx.Done():
@@ -917,19 +981,41 @@ func (a *agentClient) runHeartbeatLoop() {
 			if err := a.syncConfig(syncCtx); err != nil && a.ctx.Err() == nil {
 				log.Printf("agent config sync error: %v", err)
 			} else {
-				_ = a.sendHeartbeat(syncCtx)
-				lastSent = time.Now()
+				if hbErr := a.sendHeartbeat(syncCtx); hbErr == nil {
+					consecutiveFailures = 0
+					nextRetryAt = time.Time{}
+					lastSent = time.Now()
+				}
 			}
 			cancel()
 		case <-ticker.C:
-			hasLiveActivity := a.gateway.active.Load() > 0 || (a.gateway.playback != nil && len(a.gateway.playback.Snapshot()) > 0)
-			if !hasLiveActivity && !lastSent.IsZero() && time.Since(lastSent) < a.heartbeatInterval {
-				continue
+			now := time.Now()
+			if consecutiveFailures > 0 {
+				if now.Before(nextRetryAt) {
+					continue
+				}
+			} else {
+				hasLiveActivity := a.gateway.active.Load() > 0 || (a.gateway.playback != nil && len(a.gateway.playback.Snapshot()) > 0)
+				if !hasLiveActivity && !lastSent.IsZero() && now.Sub(lastSent) < a.heartbeatInterval {
+					continue
+				}
 			}
 			hbCtx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
-			if err := a.sendHeartbeat(hbCtx); err != nil && a.ctx.Err() == nil {
-				log.Printf("agent heartbeat warning: %v", err)
+			if err := a.sendHeartbeat(hbCtx); err != nil {
+				if a.ctx.Err() == nil {
+					consecutiveFailures++
+					wait := agentHeartbeatBackoff(consecutiveFailures)
+					nextRetryAt = time.Now().Add(wait)
+					if consecutiveFailures == 1 || consecutiveFailures == 3 || consecutiveFailures == 6 || consecutiveFailures%10 == 0 {
+						log.Printf("agent heartbeat warning (failures=%d, retry_in=%s): %v", consecutiveFailures, wait, err)
+					}
+				}
 			} else {
+				if consecutiveFailures > 0 {
+					log.Printf("agent heartbeat recovered after %d failed attempts", consecutiveFailures)
+				}
+				consecutiveFailures = 0
+				nextRetryAt = time.Time{}
 				lastSent = time.Now()
 			}
 			cancel()
@@ -958,6 +1044,12 @@ func (a *agentClient) sendHeartbeat(ctx context.Context) error {
 	runtime.ReadMemStats(&mem)
 	hostname, _ := os.Hostname()
 
+	var imgCacheStatsPtr *imageCacheStats
+	if a.gateway.imageCache != nil {
+		st := a.gateway.imageCache.Stats()
+		imgCacheStatsPtr = &st
+	}
+
 	payload := agentHeartbeatRequest{
 		AppliedRevision: appliedRev,
 		AppliedSHA256:   appliedSHA,
@@ -965,23 +1057,25 @@ func (a *agentClient) sendHeartbeat(ctx context.Context) error {
 		Arch:            runtime.GOOS + "/" + runtime.GOARCH,
 		Hostname:        hostname,
 		Metrics: edgeNodeMetrics{
-			UploadBPS:      live.UploadBPS,
-			DownloadBPS:    live.DownloadBPS,
-			UploadTotal:    live.UploadTotal,
-			DownloadTotal:  live.DownloadTotal,
-			ActiveRequests: live.ActiveRequests,
-			BlockedTotal:   a.gateway.blocked.Load(),
-			DroppedLogs:    a.dropped.Load(),
-			UptimeSeconds:  int64(time.Since(a.gateway.started).Seconds()),
-			Goroutines:     runtime.NumGoroutine(),
-			MemAllocBytes:  mem.Alloc,
-			PublicIPv4:     pubV4,
-			PublicIPv6:     pubV6,
-			BinarySHA256:   binSHA,
+			UploadBPS:       live.UploadBPS,
+			DownloadBPS:     live.DownloadBPS,
+			UploadTotal:     live.UploadTotal,
+			DownloadTotal:   live.DownloadTotal,
+			ActiveRequests:  live.ActiveRequests,
+			BlockedTotal:    a.gateway.blocked.Load(),
+			DroppedLogs:     a.dropped.Load(),
+			UptimeSeconds:   int64(time.Since(a.gateway.started).Seconds()),
+			Goroutines:      runtime.NumGoroutine(),
+			MemAllocBytes:   mem.Alloc,
+			PublicIPv4:      pubV4,
+			PublicIPv6:      pubV6,
+			BinarySHA256:    binSHA,
 			NICTraffic:     a.nicSampler.Sample(),
+			HTTP3Active:    a.gateway.HTTP3Active(),
+			ImageCache:     imgCacheStatsPtr,
 			agentTLSStatus: a.autoTLS.Status(),
-			Connections:    conns,
-			Playbacks:      playbacks,
+			Connections:     conns,
+			Playbacks:       playbacks,
 		},
 	}
 	body, err := json.Marshal(payload)

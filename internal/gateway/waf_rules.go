@@ -38,6 +38,7 @@ type wafNodeConfig struct {
 	Hosts           []string `json:"hosts,omitempty"`
 	IPs             []string `json:"ips,omitempty"`
 	Countries       []string `json:"countries,omitempty"`
+	Provinces       []string `json:"provinces,omitempty"`
 	MatchUnknownGeo bool     `json:"match_unknown_geo,omitempty"`
 	MatchMode       string   `json:"match_mode,omitempty"` // "contains" | "prefix" | "regex"
 	Patterns        []string `json:"patterns,omitempty"`
@@ -115,6 +116,7 @@ type wafEvalContext struct {
 	TargetHost  string
 	ClientIP    string
 	CountryCode string
+	Region      string
 	Path        string
 	RawQuery    string
 	UserAgent   string
@@ -146,6 +148,7 @@ type compiledWAFNode struct {
 	hosts           []string
 	prefixes        []netip.Prefix
 	countries       map[string]struct{}
+	provinces       map[string]struct{}
 	matchUnknownGeo bool
 	matchMode       string
 	patterns        []string
@@ -264,12 +267,30 @@ func summarizeWAFRuleGraph(g wafRuleGraph) string {
 		case wafNodeIPMatch:
 			parts = append(parts, fmt.Sprintf("IP匹配(%d)", len(n.Config.IPs)))
 		case wafNodeGeoMatch:
-			if len(n.Config.Countries) > 0 {
-				sample := strings.Join(n.Config.Countries[:min(3, len(n.Config.Countries))], ",")
-				if len(n.Config.Countries) > 3 {
+			var geoParts []string
+			if len(n.Config.Provinces) > 0 {
+				pSample := strings.Join(n.Config.Provinces[:min(3, len(n.Config.Provinces))], ",")
+				if len(n.Config.Provinces) > 3 {
+					pSample += "…"
+				}
+				geoParts = append(geoParts, "中国("+pSample+")")
+			}
+			var otherCountries []string
+			for _, c := range n.Config.Countries {
+				if len(n.Config.Provinces) > 0 && strings.EqualFold(strings.TrimSpace(c), "CN") {
+					continue
+				}
+				otherCountries = append(otherCountries, c)
+			}
+			if len(otherCountries) > 0 {
+				sample := strings.Join(otherCountries[:min(3, len(otherCountries))], ",")
+				if len(otherCountries) > 3 {
 					sample += "…"
 				}
-				parts = append(parts, fmt.Sprintf("地区(%s)", sample))
+				geoParts = append(geoParts, sample)
+			}
+			if len(geoParts) > 0 {
+				parts = append(parts, fmt.Sprintf("地区(%s)", strings.Join(geoParts, "+")))
 			} else {
 				parts = append(parts, "地区匹配")
 			}
@@ -425,6 +446,7 @@ func normalizeAndCompileWAFRule(rec wafRuleRecord) (wafRuleRecord, *compiledWAFR
 			usesGeo = true
 			seen := make(map[string]struct{})
 			cn.countries = make(map[string]struct{})
+			cn.provinces = make(map[string]struct{})
 			cn.matchUnknownGeo = raw.Config.MatchUnknownGeo
 			normCfg.MatchUnknownGeo = raw.Config.MatchUnknownGeo
 			for _, rawCode := range raw.Config.Countries {
@@ -443,6 +465,23 @@ func normalizeAndCompileWAFRule(rec wafRuleRecord) (wafRuleRecord, *compiledWAFR
 				cn.countries[code] = struct{}{}
 			}
 			sort.Strings(normCfg.Countries)
+			seenProv := make(map[string]struct{})
+			for _, rawProv := range raw.Config.Provinces {
+				prov, ok := normalizeChinaProvinceStrict(rawProv)
+				if !ok {
+					if strings.TrimSpace(rawProv) != "" {
+						return wafRuleRecord{}, nil, fmt.Errorf("节点「%s」中的中国省份无效：%s", label, rawProv)
+					}
+					continue
+				}
+				if _, dup := seenProv[prov]; dup {
+					continue
+				}
+				seenProv[prov] = struct{}{}
+				normCfg.Provinces = append(normCfg.Provinces, prov)
+				cn.provinces[prov] = struct{}{}
+			}
+			sort.Strings(normCfg.Provinces)
 		case wafNodePathMatch:
 			mode := strings.ToLower(strings.TrimSpace(raw.Config.MatchMode))
 			if mode == "" {
@@ -651,7 +690,7 @@ func normalizeAndCompileWAFRule(rec wafRuleRecord) (wafRuleRecord, *compiledWAFR
 			if cn.nodeType == wafNodeIPMatch && len(cn.prefixes) == 0 {
 				return wafRuleRecord{}, nil, fmt.Errorf("节点「%s」请至少填写 1 条 IP 或 CIDR", cn.label)
 			}
-			if cn.nodeType == wafNodeGeoMatch && len(cn.countries) == 0 && !cn.matchUnknownGeo {
+			if cn.nodeType == wafNodeGeoMatch && len(cn.countries) == 0 && len(cn.provinces) == 0 && !cn.matchUnknownGeo {
 				return wafRuleRecord{}, nil, fmt.Errorf("节点「%s」请至少选择 1 个国家或地区", cn.label)
 			}
 			if cn.nodeType == wafNodePathMatch && len(cn.patterns) == 0 && len(cn.regexps) == 0 {
@@ -813,6 +852,14 @@ func (n compiledWAFNode) matches(req wafEvalContext, now time.Time) bool {
 		if code == "" || code == "XX" || code == "T1" {
 			return n.matchUnknownGeo
 		}
+		if len(n.provinces) > 0 && code == "CN" {
+			prov, ok := normalizeChinaProvinceStrict(req.Region)
+			if !ok {
+				return n.matchUnknownGeo
+			}
+			_, matched := n.provinces[prov]
+			return matched
+		}
 		_, ok := n.countries[code]
 		return ok
 	case wafNodePathMatch:
@@ -934,12 +981,13 @@ func evaluateWAFRules(rules []*compiledWAFRule, req wafEvalContext) wafEvalDecis
 // a block action without depending on player, target host, path, or schedule conditions.
 // This powers the friendly homepage region-unavailable notice without causing false positives
 // for browsers on player/host/path rules.
-func (c *compiledWAFRule) EvaluateGeoOnly(countryCode, clientIP string, now time.Time) wafEvalDecision {
+func (c *compiledWAFRule) EvaluateGeoOnly(countryCode, region, clientIP string, now time.Time) wafEvalDecision {
 	if c == nil || !c.usesGeo || c.startIdx < 0 || c.startIdx >= len(c.nodes) {
 		return wafEvalDecision{}
 	}
 	req := wafEvalContext{
 		CountryCode: countryCode,
+		Region:      region,
 		ClientIP:    clientIP,
 		Now:         now,
 	}
@@ -988,12 +1036,12 @@ func (c *compiledWAFRule) EvaluateGeoOnly(countryCode, clientIP string, now time
 	return wafEvalDecision{}
 }
 
-func evaluateWAFRulesGeoOnly(rules []*compiledWAFRule, countryCode, clientIP string, now time.Time) wafEvalDecision {
+func evaluateWAFRulesGeoOnly(rules []*compiledWAFRule, countryCode, region, clientIP string, now time.Time) wafEvalDecision {
 	for _, rule := range rules {
 		if rule == nil || !rule.usesGeo {
 			continue
 		}
-		if decision := rule.EvaluateGeoOnly(countryCode, clientIP, now); decision.Blocked {
+		if decision := rule.EvaluateGeoOnly(countryCode, region, clientIP, now); decision.Blocked {
 			return decision
 		}
 	}
@@ -1333,6 +1381,7 @@ func (a *adminServer) handleWAFRuleSimulate(w http.ResponseWriter, r *http.Reque
 		TargetHost  string       `json:"target_host"`
 		ClientIP    string       `json:"client_ip"`
 		CountryCode string       `json:"country_code"`
+		Region      string       `json:"region"`
 		Path        string       `json:"path"`
 		UserAgent   string       `json:"user_agent"`
 		ClientName  string       `json:"client_name"`
@@ -1365,10 +1414,27 @@ func (a *adminServer) handleWAFRuleSimulate(w http.ResponseWriter, r *http.Reque
 	if pathVal == "" {
 		pathVal = "/"
 	}
+	simCountry := strings.ToUpper(strings.TrimSpace(req.CountryCode))
+	simRegion := strings.TrimSpace(req.Region)
+	if strings.HasPrefix(simCountry, "CN-") || strings.HasPrefix(simCountry, "CN/") {
+		tail := strings.TrimSpace(simCountry[3:])
+		if simRegion == "" {
+			if prov, ok := normalizeChinaProvinceStrict("CN-" + tail); ok {
+				simRegion = prov
+			} else if prov, ok := normalizeChinaProvinceStrict(tail); ok {
+				simRegion = prov
+			}
+		}
+		simCountry = "CN"
+	}
+	if simCountry == "CN" && simRegion != "" {
+		simRegion = normalizeChinaRegion(simRegion)
+	}
 	decision := compiled.Evaluate(wafEvalContext{
 		TargetHost:  strings.TrimSpace(req.TargetHost),
 		ClientIP:    strings.TrimSpace(req.ClientIP),
-		CountryCode: strings.ToUpper(strings.TrimSpace(req.CountryCode)),
+		CountryCode: simCountry,
+		Region:      simRegion,
 		Path:        pathVal,
 		RawQuery:    rawQuery,
 		UserAgent:   req.UserAgent,

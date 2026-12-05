@@ -54,16 +54,34 @@ func main() {
 			Addr:              cfg.AgentTLSListenAddr,
 			Handler:           handler,
 			TLSConfig:         handler.AgentTLSConfig(),
+			ErrorLog:          gateway.NewFilteredTLSErrorLogger(),
 			ReadHeaderTimeout: 15 * time.Second,
 			IdleTimeout:       120 * time.Second,
 			MaxHeaderBytes:    1 << 20,
+		}
+		var h3Server *gateway.AgentHTTP3Server
+		if cfg.AgentHTTP3Enabled {
+			var h3Err error
+			h3Server, h3Err = gateway.StartAgentHTTP3(cfg.AgentTLSListenAddr, httpsServer.TLSConfig, handler)
+			if h3Err != nil {
+				log.Printf("Agent HTTP/3 disabled (falling back to TCP HTTPS): %v", h3Err)
+			} else {
+				handler.SetHTTP3Active(true)
+				httpsServer.Handler = h3Server.WrapHandler(handler)
+				log.Printf("Agent HTTP/3 (QUIC) listening on %s (udp)", cfg.AgentTLSListenAddr)
+			}
 		}
 		shutdownDone := make(chan struct{})
 		go func() {
 			defer close(shutdownDone)
 			<-shutdownSignals
+			handler.BeginShutdown()
+			handler.SetHTTP3Active(false)
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
+			if h3Server != nil {
+				_ = h3Server.Shutdown(ctx)
+			}
 			_ = httpServer.Shutdown(ctx)
 			if err := httpsServer.Shutdown(ctx); err != nil {
 				log.Printf("graceful HTTPS shutdown failed: %v", err)
@@ -104,6 +122,7 @@ func main() {
 	go func() {
 		defer close(shutdownDone)
 		<-shutdownSignals
+		handler.BeginShutdown()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		if err := server.Shutdown(ctx); err != nil {
@@ -130,6 +149,7 @@ func applyRoleSubcommand(args []string) {
 		listen := fs.String("listen", "", "listen address (overrides LISTEN_ADDR)")
 		tlsListen := fs.String("tls-listen", "", "HTTPS listen address when --auto-tls is enabled")
 		autoTLS := fs.Bool("auto-tls", false, "enable built-in dynamic Let's Encrypt Auto-TLS")
+		http3Enabled := fs.Bool("http3", true, "enable HTTP/3 (QUIC) on UDP TLS port when Auto-TLS is enabled")
 		controller := fs.String("controller", "", "controller URL (overrides REFRACT_CONTROLLER_URL)")
 		token := fs.String("token", "", "agent enroll token (overrides REFRACT_ENROLL_TOKEN)")
 		state := fs.String("state", "", "agent state file path (overrides REFRACT_AGENT_STATE_PATH)")
@@ -142,6 +162,9 @@ func applyRoleSubcommand(args []string) {
 		}
 		if *autoTLS {
 			_ = os.Setenv("REFRACT_AGENT_AUTO_TLS", "true")
+		}
+		if !*http3Enabled {
+			_ = os.Setenv("REFRACT_AGENT_HTTP3", "false")
 		}
 		if *controller != "" {
 			_ = os.Setenv("REFRACT_CONTROLLER_URL", *controller)

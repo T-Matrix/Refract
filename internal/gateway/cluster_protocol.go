@@ -22,10 +22,26 @@ const (
 	edgeNodeStatusDraining = "draining"
 
 	edgeNodeOnlineThresholdSeconds = 30
+
+	domainProxyModeUniversal = "universal"
+	domainProxyModeStandard  = "standard"
 )
 
+func normalizeDomainProxyMode(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", domainProxyModeUniversal:
+		return domainProxyModeUniversal, true
+	case domainProxyModeStandard:
+		return domainProxyModeStandard, true
+	default:
+		return "", false
+	}
+}
+
 type edgeNodeOverrides struct {
+	ProxyMode                    *string `json:"proxy_mode,omitempty"`
 	DefaultUpstream              *string `json:"default_upstream,omitempty"`
+	UpstreamInsecureTLS          *bool   `json:"upstream_insecure_tls,omitempty"`
 	AllowedUpstreams             *string `json:"allowed_upstreams,omitempty"`
 	AllowUnsigned                *bool   `json:"allow_unsigned_targets,omitempty"`
 	PassClientIP                 *bool   `json:"pass_client_ip,omitempty"`
@@ -41,6 +57,8 @@ type edgeNodeOverrides struct {
 	TrustProxyHeaders            *bool   `json:"trust_proxy_headers,omitempty"`
 	TrustedProxyCIDRs            *string `json:"trusted_proxy_cidrs,omitempty"`
 	RealIPHeader                 *string `json:"real_ip_header,omitempty"`
+	RedirectMode                 *string `json:"redirect_mode,omitempty"`
+	RedirectRules                *string `json:"redirect_rules,omitempty"`
 }
 
 func validateProxyTrustOverrides(o *edgeNodeOverrides) error {
@@ -103,6 +121,31 @@ func validateProxyTrustOverrides(o *edgeNodeOverrides) error {
 		}
 		o.RealIPHeader = &hdr
 	}
+	if o.RedirectMode != nil {
+		norm, ok := normalizeRedirectMode(*o.RedirectMode)
+		if !ok {
+			return errors.New("redirect_mode must be proxy, direct_matched, or direct_all")
+		}
+		o.RedirectMode = &norm
+	}
+	if o.RedirectRules != nil {
+		_, cleaned, err := validateRedirectRules(*o.RedirectRules)
+		if err != nil {
+			return err
+		}
+		o.RedirectRules = &cleaned
+	}
+	if o.ProxyMode != nil {
+		norm, ok := normalizeDomainProxyMode(*o.ProxyMode)
+		if !ok {
+			return errors.New("proxy_mode must be universal or standard")
+		}
+		if norm == domainProxyModeUniversal {
+			o.ProxyMode = nil
+		} else {
+			o.ProxyMode = &norm
+		}
+	}
 	return nil
 }
 
@@ -146,6 +189,14 @@ func (o edgeNodeOverrides) ApplyTo(base runtimeSettings) runtimeSettings {
 	if o.UpstreamIPMode != nil && strings.TrimSpace(*o.UpstreamIPMode) != "" {
 		base.UpstreamIPMode = strings.TrimSpace(*o.UpstreamIPMode)
 	}
+	if o.RedirectMode != nil && strings.TrimSpace(*o.RedirectMode) != "" {
+		if norm, ok := normalizeRedirectMode(*o.RedirectMode); ok {
+			base.RedirectMode = norm
+		}
+	}
+	if o.RedirectRules != nil {
+		base.RedirectRules = strings.TrimSpace(*o.RedirectRules)
+	}
 	return base
 }
 
@@ -163,10 +214,12 @@ type edgeNodeMetrics struct {
 	PublicIPv4     string               `json:"public_ipv4,omitempty"`
 	PublicIPv6     string               `json:"public_ipv6,omitempty"`
 	BinarySHA256   string               `json:"binary_sha256,omitempty"`
-	NICTraffic     *hostNICTrafficReport `json:"nic_traffic,omitempty"`
+	NICTraffic      *hostNICTrafficReport     `json:"nic_traffic,omitempty"`
+	HTTP3Active bool            `json:"http3_active,omitempty"`
+	ImageCache  *imageCacheStats `json:"image_cache,omitempty"`
 	agentTLSStatus
-	Connections    []connectionSnapshot      `json:"connections,omitempty"`
-	Playbacks      []playbackSessionSnapshot `json:"playbacks,omitempty"`
+	Connections     []connectionSnapshot      `json:"connections,omitempty"`
+	Playbacks       []playbackSessionSnapshot `json:"playbacks,omitempty"`
 }
 
 type edgeNodeRecord struct {
@@ -305,6 +358,7 @@ type publicEdgeNode struct {
 	Version            string `json:"version,omitempty"`
 	LastSeen           int64  `json:"last_seen,omitempty"`
 	HasDefaultUpstream bool   `json:"has_default_upstream"`
+	HTTP3              bool   `json:"http3,omitempty"`
 }
 
 type agentDeployCommands struct {
@@ -366,9 +420,11 @@ type agentConfigPayload struct {
 	SignedURLTTLSeconds int64               `json:"signed_url_ttl_seconds"`
 	Runtime             runtimeSettings     `json:"runtime"`
 	Policy              agentPolicyBundle   `json:"policy"`
-	Domains             []agentDomainConfig `json:"domains,omitempty"`
-	GlobalWAFRules      []wafRuleRecord     `json:"global_waf_rules,omitempty"`
-	IPCountries         map[string]string   `json:"ip_countries,omitempty"`
+	Domains             []agentDomainConfig     `json:"domains,omitempty"`
+	GlobalWAFRules      []wafRuleRecord         `json:"global_waf_rules,omitempty"`
+	IPCountries         map[string]string       `json:"ip_countries,omitempty"`
+	IPRegions           map[string]string       `json:"ip_regions,omitempty"`
+	PlaybackUserBans    []playbackUserBanRecord `json:"playback_user_bans,omitempty"`
 }
 
 type agentConfigBundle struct {

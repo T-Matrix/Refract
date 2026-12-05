@@ -58,9 +58,15 @@ type Config struct {
 	AgentTelemetryInterval time.Duration
 	AgentAutoTLS           bool
 	AgentTLSListenAddr     string
+	AgentHTTP3Enabled      bool
 	AgentCertDir           string
 	AgentACMEEmail         string
 	AgentBinaryDir         string
+	ImageCacheEnabled      bool
+	ImageCacheMaxMB        int
+	ImageCacheTTLSeconds   int
+	RedirectMode           string
+	RedirectRules          string
 }
 
 type TargetPattern struct {
@@ -116,9 +122,15 @@ func LoadConfig() (Config, error) {
 		AgentTelemetryInterval: envDuration("REFRACT_AGENT_TELEMETRY_INTERVAL", 5*time.Second),
 		AgentAutoTLS:           envBool("REFRACT_AGENT_AUTO_TLS", false),
 		AgentTLSListenAddr:     envString("REFRACT_AGENT_TLS_LISTEN_ADDR", ":443"),
+		AgentHTTP3Enabled:      envBool("REFRACT_AGENT_HTTP3", true),
 		AgentCertDir:           strings.TrimSpace(os.Getenv("REFRACT_AGENT_CERT_DIR")),
 		AgentACMEEmail:         strings.TrimSpace(os.Getenv("REFRACT_AGENT_ACME_EMAIL")),
 		AgentBinaryDir:         strings.TrimSpace(os.Getenv("REFRACT_AGENT_BINARY_DIR")),
+		ImageCacheEnabled:      envBool("REFRACT_IMAGE_CACHE_ENABLED", false),
+		ImageCacheMaxMB:        envInt("REFRACT_IMAGE_CACHE_MAX_MB", defaultImageCacheMaxMB),
+		ImageCacheTTLSeconds:   envInt("REFRACT_IMAGE_CACHE_TTL_SECONDS", defaultImageCacheTTLSeconds),
+		RedirectMode:           redirectModeProxy,
+		RedirectRules:          "",
 	}
 	if cfg.Role == RoleAgent {
 		cfg.AdminEnabled = false
@@ -159,6 +171,10 @@ func LoadConfig() (Config, error) {
 		if err != nil {
 			return Config{}, fmt.Errorf("DEFAULT_UPSTREAM: %w", err)
 		}
+		if strings.Contains(cfg.DefaultUpstream.Path, "..") || cfg.DefaultUpstream.RawQuery != "" || cfg.DefaultUpstream.Fragment != "" {
+			return Config{}, fmt.Errorf("DEFAULT_UPSTREAM must not contain .., query, or fragment")
+		}
+		cfg.DefaultUpstream.Path = strings.TrimRight(cfg.DefaultUpstream.Path, "/")
 		cfg.DefaultUpstream.RawQuery = ""
 		cfg.DefaultUpstream.Fragment = ""
 	}

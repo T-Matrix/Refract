@@ -117,15 +117,15 @@ func (m *controllerACMEIssuer) StartIssuanceAsync(domainID string) error {
 	if !cf.Enabled || cf.EncryptedToken == "" {
 		return errors.New("请先在「系统设置 → Cloudflare DNS」启用并配置 API Token，主控才能通过 DNS-01 自动签发证书")
 	}
-	if cf.RootDomain == "" && cf.ZoneID != "" && m.gateway.cloudflare != nil {
+	if m.gateway.cloudflare != nil {
 		resolveCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		if resolved, _, rErr := m.gateway.cloudflare.activeCredentials(resolveCtx); rErr == nil && resolved.RootDomain != "" {
-			cf = resolved
-		}
+		_, _, _, zErr := m.gateway.cloudflare.ResolveZoneForHost(resolveCtx, dom.Domain)
 		cancel()
-	}
-	if !hostnameBelongsToRoot(edgeDomainBaseHost(dom.Domain), cf.RootDomain) {
-		return fmt.Errorf("域名 %q 不属于 Cloudflare 根域名 %q，无法执行 DNS-01 验证", dom.Domain, cf.RootDomain)
+		if zErr != nil {
+			return fmt.Errorf("域名 %q 未匹配到 Cloudflare 可管理区域（%v），无法执行 DNS-01 验证", dom.Domain, zErr)
+		}
+	} else if !cf.MatchesHost(dom.Domain) {
+		return fmt.Errorf("域名 %q 不属于 Cloudflare 已识别的任何根域名，无法执行 DNS-01 验证", dom.Domain)
 	}
 	m.mu.Lock()
 	if m.inFlight[domainID] {
@@ -169,17 +169,11 @@ func (m *controllerACMEIssuer) IssueDomainCertificate(ctx context.Context, domai
 		}
 		_ = m.store.UpdateEdgeDomainCertStatusOnly(statusCtx, domainID, status, errMsg)
 	}
-	storedCF, cfToken, err := m.gateway.cloudflare.activeCredentials(ctx)
+	storedCF, cfToken, cfZone, err := m.gateway.cloudflare.ResolveZoneForHost(ctx, dom.Domain)
 	if err != nil || !storedCF.Enabled || cfToken == "" {
 		if err == nil {
 			err = errors.New("cloudflare DNS is disabled or token missing")
 		}
-		persistStatus("error", err.Error())
-		return err
-	}
-	baseHost := edgeDomainBaseHost(dom.Domain)
-	if !hostnameBelongsToRoot(baseHost, storedCF.RootDomain) {
-		err = fmt.Errorf("domain %q does not belong to cloudflare root domain %q", dom.Domain, storedCF.RootDomain)
 		persistStatus("error", err.Error())
 		return err
 	}
@@ -241,7 +235,7 @@ func (m *controllerACMEIssuer) IssueDomainCertificate(ctx context.Context, domai
 			return fail(fmt.Errorf("compute dns-01 record: %w", err))
 		}
 		txtName := "_acme-challenge." + strings.TrimPrefix(strings.ToLower(authz.Identifier.Value), "*.")
-		recID, err := m.gateway.cloudflare.CreateTXTRecord(ctx, cfToken, storedCF.ZoneID, txtName, txtValue)
+		recID, err := m.gateway.cloudflare.CreateTXTRecord(ctx, cfToken, cfZone.ID, txtName, txtValue)
 		if err != nil {
 			return fail(fmt.Errorf("create Cloudflare TXT %s: %w", txtName, err))
 		}
@@ -249,7 +243,7 @@ func (m *controllerACMEIssuer) IssueDomainCertificate(ctx context.Context, domai
 			cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			_ = m.gateway.cloudflare.DeleteRecordByID(cleanCtx, cfToken, zone, id)
-		}(storedCF.ZoneID, recID)
+		}(cfZone.ID, recID)
 
 		if err := m.waitForTXTPropagation(ctx, txtName, txtValue); err != nil {
 			return fail(err)
@@ -385,11 +379,6 @@ func (m *controllerACMEIssuer) EnsureAutoRenewals(ctx context.Context, now time.
 	if !cf.Enabled || cf.EncryptedToken == "" {
 		return
 	}
-	if cf.RootDomain == "" && cf.ZoneID != "" && m.gateway.cloudflare != nil {
-		if resolved, _, rErr := m.gateway.cloudflare.activeCredentials(ctx); rErr == nil && resolved.RootDomain != "" {
-			cf = resolved
-		}
-	}
 	domains, err := m.store.ListEdgeDomains(ctx)
 	if err != nil {
 		return
@@ -398,8 +387,16 @@ func (m *controllerACMEIssuer) EnsureAutoRenewals(ctx context.Context, now time.
 		if !dom.Enabled || dom.TLSMode != domainTLSAuto || len(dom.NodeIDs) == 0 {
 			continue
 		}
-		if !hostnameBelongsToRoot(edgeDomainBaseHost(dom.Domain), cf.RootDomain) {
-			continue
+		if !cf.MatchesHost(dom.Domain) {
+			if m.gateway.cloudflare != nil {
+				if resolved, _, _, rErr := m.gateway.cloudflare.ResolveZoneForHost(ctx, dom.Domain); rErr == nil {
+					cf = resolved
+				} else {
+					continue
+				}
+			} else {
+				continue
+			}
 		}
 		needsIssue := false
 		switch dom.CertStatus {

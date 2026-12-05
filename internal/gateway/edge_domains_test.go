@@ -11,10 +11,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1108,15 +1110,15 @@ func TestEdgeDomainPerDomainCDNRealIPAndIsolation(t *testing.T) {
 		"real_ip_header":         "CF-Connecting-IP",
 	}, []string{geoRule.ID})
 
+	ctrlGW := ctrlSrv.Config.Handler.(*Gateway)
+	now := time.Now().Unix()
+	_ = ctrlGW.telemetry.saveGeo(context.Background(), "203.0.113.102", geoLocation{Country: "China", CountryCode: "CN", LookedUp: now})
+	_ = ctrlGW.telemetry.saveGeo(context.Background(), "203.0.113.17", geoLocation{Country: "China", CountryCode: "CN", LookedUp: now})
+	_ = ctrlGW.telemetry.saveGeo(context.Background(), "203.0.113.99", geoLocation{Country: "United States", CountryCode: "US", LookedUp: now})
+
 	if err := agent.agent.syncConfig(context.Background()); err != nil {
 		t.Fatalf("sync agent config: %v", err)
 	}
-	geoMap := map[string]string{
-		"203.0.113.102": "CN",
-		"203.0.113.17":  "CN",
-		"203.0.113.99":  "US",
-	}
-	agent.ipCountries.Store(&geoMap)
 
 	// 1. Trusted CDN peer on cdn.emby.test -> extracts real user IP 203.0.113.102 and forwards it upstream
 	rec := httptest.NewRecorder()
@@ -1198,5 +1200,679 @@ func TestEdgeDomainPerDomainCDNRealIPAndIsolation(t *testing.T) {
 	agent.ServeHTTP(rec8, req8)
 	if rec8.Code != http.StatusForbidden {
 		t.Fatalf("Cloudflare real_ip_header CF-Connecting-IP expected 403 for CF-IPCountry=US, got %d body=%s", rec8.Code, rec8.Body.String())
+	}
+}
+
+func TestCloudflareAutoZoneDiscoveryMultiRootDomain(t *testing.T) {
+	t.Parallel()
+
+	var cfMu sync.Mutex
+	zonesListForbidden := false
+	recordsByZone := map[string]map[string]cfDNSRecord{
+		"z_alpha": {},
+		"z_beta":  {},
+	}
+	nextID := 1
+
+	cfServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Authorization") != "Bearer cf-multi-tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}`)
+			return
+		}
+		cfMu.Lock()
+		defer cfMu.Unlock()
+
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/zones":
+			nameFilter := strings.TrimSpace(r.URL.Query().Get("name"))
+			allZones := []cfZone{
+				{ID: "z_alpha", Name: "alpha.test", Status: "active"},
+				{ID: "z_beta", Name: "beta.org", Status: "active"},
+			}
+			if nameFilter != "" {
+				var matched []cfZone
+				for _, z := range allZones {
+					if strings.EqualFold(z.Name, nameFilter) {
+						matched = append(matched, z)
+					}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": matched})
+				return
+			}
+			if zonesListForbidden {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, `{"success":false,"errors":[{"code":9109,"message":"Unauthorized to access requested resource"}]}`)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": allZones})
+
+		case strings.HasPrefix(r.URL.Path, "/zones/") && strings.HasSuffix(r.URL.Path, "/dns_records") && r.Method == http.MethodGet:
+			zoneID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/zones/"), "/dns_records")
+			wantType := r.URL.Query().Get("type")
+			wantName := r.URL.Query().Get("name")
+			var list []cfDNSRecord
+			for _, rec := range recordsByZone[zoneID] {
+				if (wantType == "" || rec.Type == wantType) && (wantName == "" || rec.Name == wantName) {
+					list = append(list, rec)
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": list})
+
+		case strings.HasPrefix(r.URL.Path, "/zones/") && strings.HasSuffix(r.URL.Path, "/dns_records") && r.Method == http.MethodPost:
+			zoneID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/zones/"), "/dns_records")
+			var rec cfDNSRecord
+			_ = json.NewDecoder(r.Body).Decode(&rec)
+			rec.ID = fmt.Sprintf("rec_%d", nextID)
+			nextID++
+			if recordsByZone[zoneID] == nil {
+				recordsByZone[zoneID] = map[string]cfDNSRecord{}
+			}
+			recordsByZone[zoneID][rec.ID] = rec
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": rec})
+
+		case strings.HasPrefix(r.URL.Path, "/zones/") && strings.Contains(r.URL.Path, "/dns_records/") && r.Method == http.MethodPut:
+			parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/zones/"), "/")
+			zoneID, recID := parts[0], parts[2]
+			var rec cfDNSRecord
+			_ = json.NewDecoder(r.Body).Decode(&rec)
+			rec.ID = recID
+			recordsByZone[zoneID][recID] = rec
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": rec})
+
+		case strings.HasPrefix(r.URL.Path, "/zones/") && strings.Contains(r.URL.Path, "/dns_records/") && r.Method == http.MethodDelete:
+			parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/zones/"), "/")
+			zoneID, recID := parts[0], parts[2]
+			delete(recordsByZone[zoneID], recID)
+			_, _ = io.WriteString(w, `{"success":true,"result":{"id":"`+recID+`"}}`)
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer cfServer.Close()
+
+	gw := newControllerTestGateway(t)
+	gw.cloudflare.apiBase = cfServer.URL
+	ctx := context.Background()
+	admin := gw.admin
+
+	// 1. Save Cloudflare config via Admin API with ONLY api_token (NO root_domain, NO zone_id)
+	putReq := httptest.NewRequest(http.MethodPut, "/_admin/api/cloudflare-dns", strings.NewReader(`{
+		"enabled": true,
+		"api_token": "cf-multi-tok",
+		"ttl": 60,
+		"proxied": false
+	}`))
+	putReq.Header.Set("Content-Type", "application/json")
+	putReq.Header.Set("Origin", "https://panel.test")
+	putReq.Host = "panel.test"
+	putRec := httptest.NewRecorder()
+	admin.handleCloudflareDNS(putRec, putReq)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT cloudflare-dns status=%d body=%s", putRec.Code, putRec.Body.String())
+	}
+	var savedSettings cloudflareDNSSettings
+	if err := json.Unmarshal(putRec.Body.Bytes(), &savedSettings); err != nil {
+		t.Fatalf("decode saved settings: %v", err)
+	}
+	if len(savedSettings.CachedZones) != 2 {
+		t.Fatalf("expected 2 auto-discovered cached_zones, got %+v", savedSettings.CachedZones)
+	}
+
+	// 2. Enroll online node and bind two domains across two DIFFERENT root domains
+	nodeA, enrA, _ := gw.telemetry.CreateEdgeNode(ctx, edgeNodeRecord{Name: "Node1", ManualIPv4: "203.0.113.50"})
+	nodeA, _, _ = gw.telemetry.CompleteEdgeNodeEnrollment(ctx, enrA, "1.0", "linux/amd64", "n1")
+	now := time.Now()
+	_ = gw.telemetry.RecordEdgeNodeHeartbeat(ctx, nodeA.ID, 1, "s", "1.0", "linux/amd64", "n1", "", "", "", now.Unix())
+
+	domAlpha, err := gw.telemetry.CreateEdgeDomain(ctx, edgeDomainRecord{
+		Domain: "play.alpha.test", Name: "Alpha", Enabled: true, NodeIDs: []string{nodeA.ID},
+		DNSMode: domainDNSCloudflareAll, DNSIPMode: "ipv4", TLSMode: domainTLSAuto,
+	})
+	if err != nil {
+		t.Fatalf("create domAlpha: %v", err)
+	}
+	domBeta, err := gw.telemetry.CreateEdgeDomain(ctx, edgeDomainRecord{
+		Domain: "emby.beta.org", Name: "Beta", Enabled: true, NodeIDs: []string{nodeA.ID},
+		DNSMode: domainDNSCloudflareFailover, DNSIPMode: "ipv4", TLSMode: domainTLSAuto,
+	})
+	if err != nil {
+		t.Fatalf("create domBeta: %v", err)
+	}
+	domUnknown, _ := gw.telemetry.CreateEdgeDomain(ctx, edgeDomainRecord{
+		Domain: "bad.unknown.net", Name: "Unknown", Enabled: true, NodeIDs: []string{nodeA.ID},
+		DNSMode: domainDNSCloudflareAll, DNSIPMode: "ipv4", TLSMode: domainTLSAuto,
+	})
+
+	if err := gw.cloudflare.SyncEdgeDomainDNS(ctx, domAlpha, "", now); err != nil {
+		t.Fatalf("SyncEdgeDomainDNS alpha: %v", err)
+	}
+	if err := gw.cloudflare.SyncEdgeDomainDNS(ctx, domBeta, "", now); err != nil {
+		t.Fatalf("SyncEdgeDomainDNS beta: %v", err)
+	}
+	if err := gw.cloudflare.SyncEdgeDomainDNS(ctx, domUnknown, "", now); err == nil {
+		t.Fatalf("expected SyncEdgeDomainDNS for unknown zone to fail")
+	}
+
+	cfMu.Lock()
+	alphaCount := len(recordsByZone["z_alpha"])
+	betaCount := len(recordsByZone["z_beta"])
+	cfMu.Unlock()
+	if alphaCount != 1 || betaCount != 1 {
+		t.Fatalf("expected 1 A record in z_alpha and 1 in z_beta, got alpha=%d beta=%d", alphaCount, betaCount)
+	}
+
+	// Verify CNAME cutover & Delete route to the right zones
+	if err := gw.cloudflare.SyncEdgeDomainCNAME(ctx, domBeta.ID, domBeta.Domain, "sched.alidns-2.com"); err != nil {
+		t.Fatalf("SyncEdgeDomainCNAME beta: %v", err)
+	}
+	cfMu.Lock()
+	var betaCNAME string
+	for _, r := range recordsByZone["z_beta"] {
+		if r.Type == "CNAME" && r.Name == "emby.beta.org" {
+			betaCNAME = r.Content
+		}
+	}
+	cfMu.Unlock()
+	if betaCNAME != "sched.alidns-2.com" {
+		t.Fatalf("expected CNAME in z_beta, got %q", betaCNAME)
+	}
+	gw.cloudflare.DeleteEdgeDomainDNS(ctx, domAlpha)
+	cfMu.Lock()
+	alphaAfterDel := len(recordsByZone["z_alpha"])
+	cfMu.Unlock()
+	if alphaAfterDel != 0 {
+		t.Fatalf("expected domAlpha record deleted from z_alpha, got %d", alphaAfterDel)
+	}
+
+	// Verify ACME DNS-01 strategy matches BOTH zones + wildcard under beta.org automatically
+	storedCF := gw.telemetry.LoadCloudflareDNS(ctx)
+	if got := gw.cluster.domainCertStrategy(domAlpha, storedCF); got != "controller_dns01" {
+		t.Fatalf("expected controller_dns01 for alpha.test, got %s", got)
+	}
+	if got := gw.cluster.domainCertStrategy(edgeDomainRecord{Domain: "*.beta.org", TLSMode: domainTLSAuto}, storedCF); got != "controller_dns01" {
+		t.Fatalf("expected controller_dns01 for *.beta.org, got %s", got)
+	}
+	if got := gw.cluster.domainCertStrategy(edgeDomainRecord{Domain: "other.unknown.net", TLSMode: domainTLSAuto}, storedCF); got != "agent_http01" {
+		t.Fatalf("expected agent_http01 for unrelated domain, got %s", got)
+	}
+
+	// 3. Test restricted token fallback: GET /zones returns 403 -> walks suffixes via GET /zones?name=...
+	cfMu.Lock()
+	zonesListForbidden = true
+	cfMu.Unlock()
+	freshStored := cloudflareDNSStored{
+		cloudflareDNSSettings: cloudflareDNSSettings{Enabled: true, TTL: 60},
+		EncryptedToken:        storedCF.EncryptedToken,
+	}
+	_ = gw.telemetry.SaveCloudflareDNS(ctx, freshStored)
+	_, _, resolvedBeta, err := gw.cloudflare.ResolveZoneForHost(ctx, "sub.deep.beta.org")
+	if err != nil || resolvedBeta.ID != "z_beta" {
+		t.Fatalf("expected suffix fallback to resolve z_beta, got %+v err=%v", resolvedBeta, err)
+	}
+}
+
+func TestStandardProxyModeDomainLifecycleAndRouting(t *testing.T) {
+	var originB *httptest.Server
+	originA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/line1/redirect-stream" {
+			http.Redirect(w, r, originB.URL+"/video.mkv", http.StatusFound)
+			return
+		}
+		_, _ = io.WriteString(w, "originA:"+r.URL.Path)
+	}))
+	defer originA.Close()
+
+	originB = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "originB:"+r.URL.Path)
+	}))
+	defer originB.Close()
+
+	tlsOrigin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "tls-origin-ok:"+r.URL.Path)
+	}))
+	defer tlsOrigin.Close()
+
+	ctrlSrv, adminClient := newTestClusterController(t, RoleController)
+
+	// Enable allow_unsigned_targets globally + empty default_upstream to prove standard mode still blocks unsigned dynamic requests.
+	rtReq := mustAdminJSONRequest(t, http.MethodPut, ctrlSrv.URL+"/_admin/api/runtime-config", map[string]any{
+		"default_upstream":                "",
+		"allowed_upstreams":               "",
+		"allow_unsigned_targets":          true,
+		"pass_client_ip":                  false,
+		"disable_cache":                   true,
+		"rewrite_max_bytes":               4 * 1024 * 1024,
+		"dns_cache_ttl_seconds":           30,
+		"dial_timeout_seconds":            10,
+		"response_header_timeout_seconds": 30,
+		"max_concurrent_requests":         128,
+		"max_concurrent_per_ip":           32,
+		"max_download_mbps_per_ip":        0,
+		"upstream_ip_mode":                "auto",
+		"redirect_mode":                   "proxy",
+	})
+	rtResp, err := adminClient.Do(rtReq)
+	if err != nil || rtResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT runtime-config failed: err=%v resp=%v", err, rtResp)
+	}
+	rtResp.Body.Close()
+
+	discResp, err := adminClient.Get(ctrlSrv.URL + "/_admin/api/nodes/discovery")
+	if err != nil {
+		t.Fatalf("GET discovery: %v", err)
+	}
+	var disc clusterDiscoveryView
+	_ = json.NewDecoder(discResp.Body).Decode(&disc)
+	discResp.Body.Close()
+
+	cfg := testConfig()
+	cfg.Role = RoleAgent
+	cfg.AdminEnabled = false
+	cfg.AllowPrivateTargets = true
+	cfg.TrustProxyHeaders = true
+	cfg.AgentControllerURL = ctrlSrv.URL
+	cfg.AgentEnrollToken = disc.Token
+	cfg.AgentStatePath = filepath.Join(t.TempDir(), "agent.json")
+	cfg.AgentHeartbeatInterval = 300 * time.Millisecond
+	cfg.AgentTelemetryInterval = time.Second
+	agent := New(cfg)
+	agent.agent.skipIPDetect.Store(true)
+	t.Cleanup(agent.Close)
+	nodeID, _, _, _ := agent.agent.Status()
+
+	// 1. Validation: missing default_upstream and self-loop must fail with 400.
+	badMissingReq := mustAdminJSONRequest(t, http.MethodPost, ctrlSrv.URL+"/_admin/api/domains", map[string]any{
+		"domain":   "std.emby.test",
+		"enabled":  true,
+		"node_ids": []string{nodeID},
+		"dns_mode": "manual",
+		"tls_mode": "external",
+		"overrides": map[string]any{
+			"proxy_mode":       "standard",
+			"default_upstream": "",
+		},
+	})
+	if res, rErr := adminClient.Do(badMissingReq); rErr != nil || res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on missing default_upstream, got err=%v status=%v", rErr, res)
+	} else {
+		res.Body.Close()
+	}
+
+	badLoopReq := mustAdminJSONRequest(t, http.MethodPost, ctrlSrv.URL+"/_admin/api/domains", map[string]any{
+		"domain":   "std.emby.test",
+		"enabled":  true,
+		"node_ids": []string{nodeID},
+		"dns_mode": "manual",
+		"tls_mode": "external",
+		"overrides": map[string]any{
+			"proxy_mode":       "standard",
+			"default_upstream": "https://std.emby.test:443",
+		},
+	})
+	if res, rErr := adminClient.Do(badLoopReq); rErr != nil || res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on self-loop upstream, got err=%v status=%v", rErr, res)
+	} else {
+		res.Body.Close()
+	}
+
+	// 2. Create standard-mode domain pointing to originA with a trailing-slash base path.
+	createReq := mustAdminJSONRequest(t, http.MethodPost, ctrlSrv.URL+"/_admin/api/domains", map[string]any{
+		"domain":         "std.emby.test",
+		"name":           "Standard Emby",
+		"enabled":        true,
+		"public_visible": false,
+		"node_ids":       []string{nodeID},
+		"dns_mode":       "manual",
+		"tls_mode":       "external",
+		"overrides": map[string]any{
+			"proxy_mode":       "standard",
+			"default_upstream": originA.URL + "/line1/",
+		},
+	})
+	createRes, err := adminClient.Do(createReq)
+	if err != nil || createRes.StatusCode != http.StatusCreated {
+		t.Fatalf("POST standard domain failed: err=%v res=%v", err, createRes)
+	}
+	var createdView edgeDomainView
+	_ = json.NewDecoder(createRes.Body).Decode(&createdView)
+	createRes.Body.Close()
+	if createdView.Overrides.ProxyMode == nil || *createdView.Overrides.ProxyMode != domainProxyModeStandard {
+		t.Fatalf("expected proxy_mode=standard, got %+v", createdView.Overrides.ProxyMode)
+	}
+	if createdView.Overrides.DefaultUpstream == nil || *createdView.Overrides.DefaultUpstream != originA.URL+"/line1" {
+		t.Fatalf("expected trimmed upstream %q, got %v", originA.URL+"/line1", createdView.Overrides.DefaultUpstream)
+	}
+
+	if err := agent.agent.syncConfig(context.Background()); err != nil {
+		t.Fatalf("sync agent config: %v", err)
+	}
+
+	// 3. Direct client access to root and Emby paths proxies directly to originA (never portal landing page).
+	recRoot := httptest.NewRecorder()
+	agent.ServeHTTP(recRoot, httptest.NewRequest(http.MethodGet, "https://std.emby.test/", nil))
+	if recRoot.Code != http.StatusOK || recRoot.Body.String() != "originA:/line1/" {
+		t.Fatalf("GET / got status=%d body=%q", recRoot.Code, recRoot.Body.String())
+	}
+	recInfo := httptest.NewRecorder()
+	agent.ServeHTTP(recInfo, httptest.NewRequest(http.MethodGet, "https://std.emby.test/emby/System/Info", nil))
+	if recInfo.Code != http.StatusOK || recInfo.Body.String() != "originA:/line1/emby/System/Info" {
+		t.Fatalf("GET /emby/System/Info got status=%d body=%q", recInfo.Code, recInfo.Body.String())
+	}
+
+	// 4. Unsigned dynamic URL on standard domain MUST fail with 403 even with global allow_unsigned_targets=true.
+	recLeech := httptest.NewRecorder()
+	agent.ServeHTTP(recLeech, httptest.NewRequest(http.MethodGet, "https://std.emby.test/"+originB.URL+"/secret", nil))
+	if recLeech.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on unsigned dynamic request in standard mode, got %d body=%q", recLeech.Code, recLeech.Body.String())
+	}
+
+	// 5. 302 redirect from originA -> signed URL on std.emby.test -> works cleanly on follow-up request.
+	rec302 := httptest.NewRecorder()
+	agent.ServeHTTP(rec302, httptest.NewRequest(http.MethodGet, "https://std.emby.test/redirect-stream", nil))
+	if rec302.Code != http.StatusFound {
+		t.Fatalf("expected 302 from originA redirect, got %d", rec302.Code)
+	}
+	loc := rec302.Header().Get("Location")
+	if !strings.HasPrefix(loc, "https://std.emby.test/http") || !strings.Contains(loc, "sig=") {
+		t.Fatalf("expected signed Location on std.emby.test, got %q", loc)
+	}
+	parsedLoc, parseErr := url.Parse(loc)
+	if parseErr != nil {
+		t.Fatalf("parse signed Location %q: %v", loc, parseErr)
+	}
+	recStream := httptest.NewRecorder()
+	agent.ServeHTTP(recStream, httptest.NewRequest(http.MethodGet, "https://std.emby.test"+parsedLoc.RequestURI(), nil))
+	if recStream.Code != http.StatusOK || recStream.Body.String() != "originB:/video.mkv" {
+		t.Fatalf("expected 200 following signed 302 URL, got %d body=%q", recStream.Code, recStream.Body.String())
+	}
+
+	// 6. Under global policy=blacklist, unsigned dynamic request STILL fails 403 on standard domain.
+	blReq := mustAdminJSONRequest(t, http.MethodPut, ctrlSrv.URL+"/_admin/api/policy", map[string]string{"mode": proxyModeBlacklist})
+	if res, bErr := adminClient.Do(blReq); bErr != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("PUT policy blacklist failed: err=%v res=%v", bErr, res)
+	} else {
+		res.Body.Close()
+	}
+	if err := agent.agent.syncConfig(context.Background()); err != nil {
+		t.Fatalf("sync blacklist config: %v", err)
+	}
+	recLeechBL := httptest.NewRecorder()
+	agent.ServeHTTP(recLeechBL, httptest.NewRequest(http.MethodGet, "https://std.emby.test/"+originB.URL+"/secret", nil))
+	if recLeechBL.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on unsigned dynamic under blacklist in standard mode, got %d", recLeechBL.Code)
+	}
+
+	// 7. Under global policy=whitelist (even empty whitelist), standard backend & signed 302 work without duplicating into global whitelist,
+	//    AND even if target IP is in global whitelist, unsigned dynamic request on standard domain is still rejected 403.
+	wlReq := mustAdminJSONRequest(t, http.MethodPut, ctrlSrv.URL+"/_admin/api/policy", map[string]string{"mode": proxyModeWhitelist})
+	if res, wErr := adminClient.Do(wlReq); wErr != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("PUT policy whitelist failed: err=%v res=%v", wErr, res)
+	} else {
+		res.Body.Close()
+	}
+	if err := agent.agent.syncConfig(context.Background()); err != nil {
+		t.Fatalf("sync whitelist config: %v", err)
+	}
+	recWLDirect := httptest.NewRecorder()
+	agent.ServeHTTP(recWLDirect, httptest.NewRequest(http.MethodGet, "https://std.emby.test/emby/System/Info", nil))
+	if recWLDirect.Code != http.StatusOK || recWLDirect.Body.String() != "originA:/line1/emby/System/Info" {
+		t.Fatalf("expected 200 for standard domain under global whitelist, got %d body=%q", recWLDirect.Code, recWLDirect.Body.String())
+	}
+	recWLStream := httptest.NewRecorder()
+	agent.ServeHTTP(recWLStream, httptest.NewRequest(http.MethodGet, "https://std.emby.test"+parsedLoc.RequestURI(), nil))
+	if recWLStream.Code != http.StatusOK || recWLStream.Body.String() != "originB:/video.mkv" {
+		t.Fatalf("expected 200 for signed 302 stream under global whitelist, got %d body=%q", recWLStream.Code, recWLStream.Body.String())
+	}
+	allowRuleReq := mustAdminJSONRequest(t, http.MethodPut, ctrlSrv.URL+"/_admin/api/rules/domain", map[string]any{
+		"access": "allow", "domain": "127.0.0.1",
+	})
+	if res, aErr := adminClient.Do(allowRuleReq); aErr != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("PUT allow rule failed: err=%v res=%v", aErr, res)
+	} else {
+		res.Body.Close()
+	}
+	if err := agent.agent.syncConfig(context.Background()); err != nil {
+		t.Fatalf("sync whitelist rule config: %v", err)
+	}
+	recLeechWL := httptest.NewRecorder()
+	agent.ServeHTTP(recLeechWL, httptest.NewRequest(http.MethodGet, "https://std.emby.test/"+originB.URL+"/secret", nil))
+	if recLeechWL.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on unsigned dynamic even when host in global whitelist, got %d", recLeechWL.Code)
+	}
+
+	// Reset policy back to off for remaining checks.
+	offReq := mustAdminJSONRequest(t, http.MethodPut, ctrlSrv.URL+"/_admin/api/policy", map[string]string{"mode": proxyModeOff})
+	if res, oErr := adminClient.Do(offReq); oErr != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("PUT policy off failed: err=%v res=%v", oErr, res)
+	} else {
+		res.Body.Close()
+	}
+
+	// 8. Self-signed TLS backend: fails with upstream_insecure_tls=false, succeeds with upstream_insecure_tls=true.
+	updateStrictReq := mustAdminJSONRequest(t, http.MethodPut, ctrlSrv.URL+"/_admin/api/domains/"+createdView.ID, map[string]any{
+		"domain":   "std.emby.test",
+		"name":     "Standard TLS Test",
+		"enabled":  true,
+		"node_ids": []string{nodeID},
+		"dns_mode": "manual",
+		"tls_mode": "external",
+		"overrides": map[string]any{
+			"proxy_mode":            "standard",
+			"default_upstream":      tlsOrigin.URL,
+			"upstream_insecure_tls": false,
+		},
+	})
+	if res, uErr := adminClient.Do(updateStrictReq); uErr != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("PUT strict TLS failed: err=%v res=%v", uErr, res)
+	} else {
+		res.Body.Close()
+	}
+	if err := agent.agent.syncConfig(context.Background()); err != nil {
+		t.Fatalf("sync strict TLS config: %v", err)
+	}
+	recStrict := httptest.NewRecorder()
+	agent.ServeHTTP(recStrict, httptest.NewRequest(http.MethodGet, "https://std.emby.test/test", nil))
+	if recStrict.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 against self-signed upstream when insecure TLS disabled, got %d body=%q", recStrict.Code, recStrict.Body.String())
+	}
+
+	updateInsecureReq := mustAdminJSONRequest(t, http.MethodPut, ctrlSrv.URL+"/_admin/api/domains/"+createdView.ID, map[string]any{
+		"domain":   "std.emby.test",
+		"name":     "Standard TLS Insecure",
+		"enabled":  true,
+		"node_ids": []string{nodeID},
+		"dns_mode": "manual",
+		"tls_mode": "external",
+		"overrides": map[string]any{
+			"proxy_mode":            "standard",
+			"default_upstream":      tlsOrigin.URL,
+			"upstream_insecure_tls": true,
+		},
+	})
+	if res, uErr := adminClient.Do(updateInsecureReq); uErr != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("PUT insecure TLS failed: err=%v res=%v", uErr, res)
+	} else {
+		res.Body.Close()
+	}
+	if err := agent.agent.syncConfig(context.Background()); err != nil {
+		t.Fatalf("sync insecure TLS config: %v", err)
+	}
+	recInsecure := httptest.NewRecorder()
+	agent.ServeHTTP(recInsecure, httptest.NewRequest(http.MethodGet, "https://std.emby.test/test", nil))
+	if recInsecure.Code != http.StatusOK || recInsecure.Body.String() != "tls-origin-ok:/test" {
+		t.Fatalf("expected 200 against self-signed upstream with insecure TLS enabled, got %d body=%q", recInsecure.Code, recInsecure.Body.String())
+	}
+
+	// 9. Switching back to universal mode without default_upstream restores public landing page.
+	switchBackReq := mustAdminJSONRequest(t, http.MethodPut, ctrlSrv.URL+"/_admin/api/domains/"+createdView.ID, map[string]any{
+		"domain":   "std.emby.test",
+		"name":     "Universal Back",
+		"enabled":  true,
+		"node_ids": []string{nodeID},
+		"dns_mode": "manual",
+		"tls_mode": "external",
+		"overrides": map[string]any{
+			"proxy_mode": "universal",
+		},
+	})
+	if res, sErr := adminClient.Do(switchBackReq); sErr != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("PUT universal switch failed: err=%v res=%v", sErr, res)
+	} else {
+		res.Body.Close()
+	}
+	if err := agent.agent.syncConfig(context.Background()); err != nil {
+		t.Fatalf("sync universal config: %v", err)
+	}
+	recPortal := httptest.NewRecorder()
+	agent.ServeHTTP(recPortal, httptest.NewRequest(http.MethodGet, "https://std.emby.test/", nil))
+	if recPortal.Code != http.StatusOK || !strings.Contains(recPortal.Body.String(), "Refract · 通用反向代理") {
+		t.Fatalf("expected universal landing page after switching back, got %d body=%q", recPortal.Code, recPortal.Body.String())
+	}
+}
+
+func TestStandardProxyModeAuditSecurityInvariants(t *testing.T) {
+	originPlain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "plain-ok:"+r.URL.Path)
+	}))
+	defer originPlain.Close()
+
+	var tlsOriginB *httptest.Server
+	tlsOriginA := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/a/b/redirect-plain":
+			http.Redirect(w, r, originPlain.URL+"/stream.mkv", http.StatusFound)
+			return
+		case "/a/b/redirect-tlsb":
+			http.Redirect(w, r, tlsOriginB.URL+"/secret.mkv", http.StatusFound)
+			return
+		default:
+			_, _ = io.WriteString(w, "tlsA:"+r.URL.Path)
+		}
+	}))
+	defer tlsOriginA.Close()
+
+	tlsOriginB = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "tlsB:"+r.URL.Path)
+	}))
+	defer tlsOriginB.Close()
+
+	ctrlSrv, adminClient := newTestClusterController(t, RoleController)
+	discResp, err := adminClient.Get(ctrlSrv.URL + "/_admin/api/nodes/discovery")
+	if err != nil {
+		t.Fatalf("GET discovery: %v", err)
+	}
+	var disc clusterDiscoveryView
+	_ = json.NewDecoder(discResp.Body).Decode(&disc)
+	discResp.Body.Close()
+
+	cfg := testConfig()
+	cfg.Role = RoleAgent
+	cfg.AdminEnabled = false
+	cfg.AllowPrivateTargets = true
+	cfg.AgentControllerURL = ctrlSrv.URL
+	cfg.AgentEnrollToken = disc.Token
+	cfg.AgentStatePath = filepath.Join(t.TempDir(), "agent-audit.json")
+	cfg.AgentHeartbeatInterval = 300 * time.Millisecond
+	cfg.AgentTelemetryInterval = time.Second
+	agent := New(cfg)
+	agent.agent.skipIPDetect.Store(true)
+	t.Cleanup(agent.Close)
+	nodeID, _, _, _ := agent.agent.Status()
+
+	// 1. Self-loop rejection for http:80 and wildcard domains.
+	for _, tc := range []struct {
+		domain   string
+		upstream string
+	}{
+		{"loop80.emby.test", "http://loop80.emby.test:80"},
+		{"*.wildloop.test", "https://sub.wildloop.test"},
+	} {
+		badReq := mustAdminJSONRequest(t, http.MethodPost, ctrlSrv.URL+"/_admin/api/domains", map[string]any{
+			"domain": tc.domain, "enabled": true, "node_ids": []string{nodeID},
+			"dns_mode": "manual", "tls_mode": "external",
+			"overrides": map[string]any{"proxy_mode": "standard", "default_upstream": tc.upstream},
+		})
+		res, rErr := adminClient.Do(badReq)
+		if rErr != nil || res.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 self-loop for %s -> %s, got err=%v status=%v", tc.domain, tc.upstream, rErr, res)
+		}
+		res.Body.Close()
+	}
+
+	// 2. Create two standard-mode domains on the same agent.
+	for _, item := range []struct {
+		domain   string
+		upstream string
+		insecure bool
+	}{
+		{"std-a.emby.test", tlsOriginA.URL + "/a/b", true},
+		{"std-b.emby.test", originPlain.URL, true},
+	} {
+		req := mustAdminJSONRequest(t, http.MethodPost, ctrlSrv.URL+"/_admin/api/domains", map[string]any{
+			"domain": item.domain, "name": item.domain, "enabled": true,
+			"node_ids": []string{nodeID}, "dns_mode": "manual", "tls_mode": "external",
+			"overrides": map[string]any{
+				"proxy_mode":            "standard",
+				"default_upstream":      item.upstream,
+				"upstream_insecure_tls": item.insecure,
+			},
+		})
+		res, cErr := adminClient.Do(req)
+		if cErr != nil || res.StatusCode != http.StatusCreated {
+			t.Fatalf("create %s failed: err=%v res=%v", item.domain, cErr, res)
+		}
+		res.Body.Close()
+	}
+	if err := agent.agent.syncConfig(context.Background()); err != nil {
+		t.Fatalf("syncConfig failed: %v", err)
+	}
+
+	// 3. Subpath DefaultUpstream cleans /../secret before joining onto /a/b.
+	recClean := httptest.NewRecorder()
+	reqClean := httptest.NewRequest(http.MethodGet, "https://std-a.emby.test/ok", nil)
+	reqClean.URL.Path = "/../secret"
+	agent.ServeHTTP(recClean, reqClean)
+	if recClean.Code != http.StatusOK || recClean.Body.String() != "tlsA:/a/b/secret" {
+		t.Fatalf("expected cleaned subpath tlsA:/a/b/secret, got status=%d body=%q", recClean.Code, recClean.Body.String())
+	}
+
+	// 4. Scoped HMAC URL issued on std-a MUST work on std-a and MUST return 403 if replayed on std-b.
+	recRedirPlain := httptest.NewRecorder()
+	agent.ServeHTTP(recRedirPlain, httptest.NewRequest(http.MethodGet, "https://std-a.emby.test/redirect-plain", nil))
+	if recRedirPlain.Code != http.StatusFound {
+		t.Fatalf("expected 302 redirect-plain, got %d", recRedirPlain.Code)
+	}
+	parsedPlainLoc, err := url.Parse(recRedirPlain.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse Location failed: %v", err)
+	}
+	recOwnScope := httptest.NewRecorder()
+	agent.ServeHTTP(recOwnScope, httptest.NewRequest(http.MethodGet, "https://std-a.emby.test"+parsedPlainLoc.RequestURI(), nil))
+	if recOwnScope.Code != http.StatusOK || recOwnScope.Body.String() != "plain-ok:/stream.mkv" {
+		t.Fatalf("expected 200 on owning domain std-a, got %d body=%q", recOwnScope.Code, recOwnScope.Body.String())
+	}
+	recCrossScope := httptest.NewRecorder()
+	agent.ServeHTTP(recCrossScope, httptest.NewRequest(http.MethodGet, "https://std-b.emby.test"+parsedPlainLoc.RequestURI(), nil))
+	if recCrossScope.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 replaying scoped HMAC URL on std-b, got %d body=%q", recCrossScope.Code, recCrossScope.Body.String())
+	}
+
+	// 5. UpstreamInsecureTLS must NOT bypass TLS verification for a different HTTPS host reached via 302.
+	recRedirTLSB := httptest.NewRecorder()
+	agent.ServeHTTP(recRedirTLSB, httptest.NewRequest(http.MethodGet, "https://std-a.emby.test/redirect-tlsb", nil))
+	if recRedirTLSB.Code != http.StatusFound {
+		t.Fatalf("expected 302 redirect-tlsb, got %d", recRedirTLSB.Code)
+	}
+	parsedTLSBLoc, err := url.Parse(recRedirTLSB.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse TLSB Location failed: %v", err)
+	}
+	recTLSB := httptest.NewRecorder()
+	agent.ServeHTTP(recTLSB, httptest.NewRequest(http.MethodGet, "https://std-a.emby.test"+parsedTLSBLoc.RequestURI(), nil))
+	if recTLSB.Code == http.StatusOK || strings.Contains(recTLSB.Body.String(), "tlsB:") {
+		t.Fatalf("expected TLS verification failure for non-default self-signed upstream tlsB, got status=%d body=%q", recTLSB.Code, recTLSB.Body.String())
 	}
 }

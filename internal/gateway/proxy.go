@@ -22,20 +22,26 @@ import (
 )
 
 type runtimeSnapshot struct {
-	PublicBaseURL     *url.URL
-	DefaultUpstream   *url.URL
-	AllowedUpstreams  []TargetPattern
-	AllowUnsigned     bool
-	PassClientIP      bool
-	DisableCache      bool
-	RewriteMaxBytes   int64
-	DNSCacheTTL       time.Duration
-	DialTimeout       time.Duration
-	ResponseTimeout   time.Duration
-	UpstreamIPMode    string
-	TrustProxyHeaders bool
-	TrustedProxyCIDRs []netip.Prefix
-	RealIPHeader      string
+	PublicBaseURL       *url.URL
+	DefaultUpstream     *url.URL
+	ProxyMode           string
+	UpstreamInsecureTLS bool
+	AllowedUpstreams    []TargetPattern
+	AllowUnsigned       bool
+	PassClientIP        bool
+	DisableCache        bool
+	RewriteMaxBytes     int64
+	DNSCacheTTL         time.Duration
+	DialTimeout         time.Duration
+	ResponseTimeout     time.Duration
+	UpstreamIPMode      string
+	TrustProxyHeaders   bool
+	TrustedProxyCIDRs   []netip.Prefix
+	RealIPHeader        string
+	ImageCacheEnabled   bool
+	ImageCacheTTL       time.Duration
+	RedirectMode        string
+	RedirectPatterns    []TargetPattern
 }
 
 func (rt runtimeSnapshot) clientIP(request *http.Request) string {
@@ -47,6 +53,15 @@ func runtimeSnapshotFromConfig(cfg Config) runtimeSnapshot {
 	if !ok {
 		ipMode = upstreamIPAuto
 	}
+	imgTTL := cfg.ImageCacheTTLSeconds
+	if imgTTL <= 0 {
+		imgTTL = defaultImageCacheTTLSeconds
+	}
+	redirMode, ok := normalizeRedirectMode(cfg.RedirectMode)
+	if !ok {
+		redirMode = redirectModeProxy
+	}
+	redirPatterns, _, _ := validateRedirectRules(cfg.RedirectRules)
 	return runtimeSnapshot{
 		PublicBaseURL:     cfg.PublicBaseURL,
 		DefaultUpstream:   cfg.DefaultUpstream,
@@ -61,25 +76,42 @@ func runtimeSnapshotFromConfig(cfg Config) runtimeSnapshot {
 		UpstreamIPMode:    ipMode,
 		TrustProxyHeaders: cfg.TrustProxyHeaders,
 		TrustedProxyCIDRs: append([]netip.Prefix(nil), cfg.TrustedProxyCIDRs...),
+		ImageCacheEnabled: cfg.ImageCacheEnabled,
+		ImageCacheTTL:     time.Duration(imgTTL) * time.Second,
+		RedirectMode:      redirMode,
+		RedirectPatterns:  redirPatterns,
 	}
 }
 
 type dynamicTransport struct {
-	current atomic.Pointer[http.Transport]
+	current  atomic.Pointer[http.Transport]
+	insecure atomic.Pointer[http.Transport]
 }
 
-func newDynamicTransport(initial *http.Transport) *dynamicTransport {
+func newDynamicTransport(secure, insecure *http.Transport) *dynamicTransport {
 	dt := &dynamicTransport{}
-	dt.current.Store(initial)
+	dt.current.Store(secure)
+	if insecure != nil {
+		dt.insecure.Store(insecure)
+	}
 	return dt
 }
 
 func (t *dynamicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if info, _ := req.Context().Value(targetContextKey{}).(*targetInfo); info != nil && info.UpstreamInsecureTLS {
+		if ins := t.insecure.Load(); ins != nil {
+			return ins.RoundTrip(req)
+		}
+	}
 	return t.current.Load().RoundTrip(req)
 }
 
 func (t *dynamicTransport) Swap(next *http.Transport) *http.Transport {
 	return t.current.Swap(next)
+}
+
+func (t *dynamicTransport) SwapInsecure(next *http.Transport) *http.Transport {
+	return t.insecure.Swap(next)
 }
 
 func (t *dynamicTransport) Load() *http.Transport {
@@ -89,6 +121,9 @@ func (t *dynamicTransport) Load() *http.Transport {
 func (t *dynamicTransport) CloseIdleConnections() {
 	if current := t.current.Load(); current != nil {
 		current.CloseIdleConnections()
+	}
+	if insecure := t.insecure.Load(); insecure != nil {
+		insecure.CloseIdleConnections()
 	}
 }
 
@@ -116,21 +151,24 @@ type Gateway struct {
 	bandwidth    *bandwidthLimiter
 	quota        *domainQuotaManager
 	meter        *rateMeter
-	connections  *connectionTracker
+	connections    *connectionTracker
 	playback     *playbackTracker
-	started       time.Time
-	active        atomic.Int64
-	blocked       atomic.Uint64
-	restarting    atomic.Bool
-	draining      atomic.Bool
-	closing       atomic.Bool
-	publicPortal  atomic.Bool
+	imageCache   *imageEdgeCache
+	started      time.Time
+	active         atomic.Int64
+	blocked        atomic.Uint64
+	restarting     atomic.Bool
+	draining       atomic.Bool
+	closing        atomic.Bool
+	http3Active    atomic.Bool
+	publicPortal   atomic.Bool
 	watchSyncLast atomic.Int64
 	watchSyncBusy atomic.Bool
 	rewriteSem    chan struct{}
 	policy          atomic.Pointer[proxyPolicy]
 	runtimeState    atomic.Pointer[runtimeSnapshot]
 	ipCountries     atomic.Pointer[map[string]string]
+	ipRegions       atomic.Pointer[map[string]string]
 	assignedDomains atomic.Pointer[[]agentDomainRuntime]
 	globalWAFRules  atomic.Pointer[[]*compiledWAFRule]
 }
@@ -139,6 +177,7 @@ type agentDomainRuntime struct {
 	ID         string
 	Pattern    string
 	Runtime    runtimeSnapshot
+	Stats      *domainTrafficCounter
 	Bandwidth  *bandwidthLimiter
 	Limiter    *requestLimiter
 	WAFRules   []*compiledWAFRule
@@ -206,14 +245,33 @@ func (g *Gateway) applyAssignedDomains(domains []agentDomainConfig, baseRuntime 
 			domCfg.TrustedProxyCIDRs = parseTrustedProxyCIDRs(*dom.Overrides.TrustedProxyCIDRs)
 		}
 		domRT := runtimeSnapshotFromConfig(domCfg)
+		if dom.Overrides.ProxyMode != nil {
+			if normMode, ok := normalizeDomainProxyMode(*dom.Overrides.ProxyMode); ok {
+				domRT.ProxyMode = normMode
+			}
+		} else {
+			domRT.ProxyMode = domainProxyModeUniversal
+		}
+		if dom.Overrides.UpstreamInsecureTLS != nil && domRT.ProxyMode == domainProxyModeStandard {
+			domRT.UpstreamInsecureTLS = *dom.Overrides.UpstreamInsecureTLS
+		} else {
+			domRT.UpstreamInsecureTLS = false
+		}
 		if dom.Overrides.RealIPHeader != nil {
 			domRT.RealIPHeader = strings.TrimSpace(*dom.Overrides.RealIPHeader)
 		}
 		domWAF, domWAFGeo := compileWAFRulesList(dom.WAFRules)
+		var domStats *domainTrafficCounter
+		if prevItem, ok := prevByID[dom.ID]; ok && prevItem.Stats != nil {
+			domStats = prevItem.Stats
+		} else {
+			domStats = newDomainTrafficCounter()
+		}
 		list = append(list, agentDomainRuntime{
 			ID:         dom.ID,
 			Pattern:    pattern,
 			Runtime:    domRT,
+			Stats:      domStats,
 			Bandwidth:  bw,
 			Limiter:    lim,
 			WAFRules:   domWAF,
@@ -223,33 +281,37 @@ func (g *Gateway) applyAssignedDomains(domains []agentDomainConfig, baseRuntime 
 	g.assignedDomains.Store(&list)
 }
 
-func (g *Gateway) matchAssignedDomain(request *http.Request, fallback runtimeSnapshot) (rt runtimeSnapshot, bw *bandwidthLimiter, lim *requestLimiter, domWAF []*compiledWAFRule, matched bool, enforced bool) {
+func (g *Gateway) matchAssignedDomainRuntime(request *http.Request) (*agentDomainRuntime, bool) {
 	ptr := g.assignedDomains.Load()
 	if ptr == nil || len(*ptr) == 0 {
-		return fallback, nil, nil, nil, true, false
+		return nil, false
 	}
 	reqHost := normalizeHost(stripHostPort(request.Host))
 	// Prefer exact match first, then single-level wildcard match.
-	var found *agentDomainRuntime
 	for i := range *ptr {
 		item := &(*ptr)[i]
 		if !strings.HasPrefix(item.Pattern, "*.") && item.Pattern == reqHost {
-			found = item
-			break
+			return item, true
 		}
 	}
-	if found == nil {
-		for i := range *ptr {
-			item := &(*ptr)[i]
-			if strings.HasPrefix(item.Pattern, "*.") && matchEdgeDomainHost(item.Pattern, reqHost) {
-				found = item
-				break
-			}
+	for i := range *ptr {
+		item := &(*ptr)[i]
+		if strings.HasPrefix(item.Pattern, "*.") && matchEdgeDomainHost(item.Pattern, reqHost) {
+			return item, true
 		}
 	}
-	if found == nil {
-		return fallback, nil, nil, nil, false, true
+	return nil, true
+}
+
+func (g *Gateway) matchAssignedDomainWithRuntime(request *http.Request, fallback runtimeSnapshot) (found *agentDomainRuntime, rt runtimeSnapshot, bw *bandwidthLimiter, lim *requestLimiter, domWAF []*compiledWAFRule, matched bool, enforced bool) {
+	found, enforced = g.matchAssignedDomainRuntime(request)
+	if !enforced {
+		return nil, fallback, nil, nil, nil, true, false
 	}
+	if found == nil {
+		return nil, fallback, nil, nil, nil, false, true
+	}
+	reqHost := normalizeHost(stripHostPort(request.Host))
 	resolved := found.Runtime
 	if reqHost != "" {
 		scheme := "https"
@@ -268,7 +330,12 @@ func (g *Gateway) matchAssignedDomain(request *http.Request, fallback runtimeSna
 			resolved.PublicBaseURL = parsed
 		}
 	}
-	return resolved, found.Bandwidth, found.Limiter, found.WAFRules, true, true
+	return found, resolved, found.Bandwidth, found.Limiter, found.WAFRules, true, true
+}
+
+func (g *Gateway) matchAssignedDomain(request *http.Request, fallback runtimeSnapshot) (rt runtimeSnapshot, bw *bandwidthLimiter, lim *requestLimiter, domWAF []*compiledWAFRule, matched bool, enforced bool) {
+	_, rt, bw, lim, domWAF, matched, enforced = g.matchAssignedDomainWithRuntime(request, fallback)
+	return
 }
 
 func New(cfg Config) *Gateway {
@@ -310,8 +377,12 @@ func NewChecked(cfg Config) (*Gateway, error) {
 		gateway.meter = newRateMeter()
 		gateway.connections = newConnectionTracker()
 		gateway.playback = newPlaybackTracker()
+		gateway.imageCache = newImageEdgeCache(cfg.ImageCacheEnabled, cfg.ImageCacheMaxMB, cfg.ImageCacheTTLSeconds)
 		gateway.rewriteSem = make(chan struct{}, 16)
-		gateway.transport = newDynamicTransport(gateway.newUpstreamTransport(cfg.ResponseTimeout))
+		gateway.transport = newDynamicTransport(
+			gateway.newUpstreamTransport(cfg.ResponseTimeout, false),
+			gateway.newUpstreamTransport(cfg.ResponseTimeout, true),
+		)
 		gateway.proxy = &httputil.ReverseProxy{
 			Rewrite:        gateway.rewriteRequest,
 			Transport:      gateway.transport,
@@ -344,6 +415,7 @@ func NewChecked(cfg Config) (*Gateway, error) {
 		}
 		gateway.policy.Store(policy)
 		gateway.reloadWAFRules(context.Background())
+		gateway.reloadPlaybackUserBans(context.Background())
 		reporter, err := newTelegramReporter(store, gateway, cfg.AdminSessionSecret)
 		if err != nil {
 			store.Close()
@@ -428,6 +500,11 @@ func NewChecked(cfg Config) (*Gateway, error) {
 		}
 		gateway.axisnow = anManager
 		gateway.cluster = newClusterController(gateway, store)
+		if gateway.geo != nil {
+			gateway.geo.onGeoSaved = func(string, geoLocation) {
+				gateway.cluster.NotifyGeoUpdated(context.Background())
+			}
+		}
 	}
 	if cfg.Role == RoleAgent {
 		agent, err := newAgentClient(gateway, cfg)
@@ -457,6 +534,16 @@ func (g *Gateway) notifyClusterConfigChanged(nodeID string) {
 	}
 }
 
+func (g *Gateway) SetHTTP3Active(active bool) {
+	if g != nil {
+		g.http3Active.Store(active)
+	}
+}
+
+func (g *Gateway) HTTP3Active() bool {
+	return g != nil && g.http3Active.Load()
+}
+
 func (g *Gateway) AgentAutoTLS() bool {
 	return g != nil && g.agent != nil && g.agent.autoTLS != nil
 }
@@ -475,6 +562,60 @@ func (g *Gateway) AgentHTTPHandler() http.Handler {
 	return g.agent.autoTLS.HTTPChallengeHandler(g)
 }
 
+var suppressedTLSErrorSubstrings = []string{
+	"missing server name",
+	"agent domain is not configured yet",
+	"host is not allowed",
+	"domain is not assigned",
+	"acme/autocert: host ",
+	"first record does not look like a tls handshake",
+	"client sent an http request to an https server",
+	"unsupported sslv2",
+	"client offered only unsupported versions",
+	"no cipher suite supported",
+	"remote error: tls: unknown certificate",
+	"remote error: tls: bad certificate",
+	"remote error: tls: certificate unknown",
+	": eof",
+	"unexpected eof",
+	"connection reset by peer",
+	"broken pipe",
+	"i/o timeout",
+}
+
+func shouldSuppressTLSErrorLog(msg string) bool {
+	if !strings.Contains(msg, "http: TLS handshake error from ") {
+		return false
+	}
+	lower := strings.ToLower(msg)
+	for _, pat := range suppressedTLSErrorSubstrings {
+		if strings.Contains(lower, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+type filteredTLSErrorWriter struct {
+	dst io.Writer
+}
+
+func (w *filteredTLSErrorWriter) Write(p []byte) (int, error) {
+	if shouldSuppressTLSErrorLog(string(p)) {
+		return len(p), nil
+	}
+	if w.dst == nil {
+		return len(p), nil
+	}
+	return w.dst.Write(p)
+}
+
+// NewFilteredTLSErrorLogger returns an http.Server ErrorLog logger that drops noisy
+// internet-scanner TLS handshake errors while preserving genuine TLS or internal errors.
+func NewFilteredTLSErrorLogger() *log.Logger {
+	return log.New(&filteredTLSErrorWriter{dst: log.Writer()}, "", log.Flags())
+}
+
 func (g *Gateway) liveRuntime() runtimeSnapshot {
 	if snap := g.runtimeState.Load(); snap != nil {
 		return *snap
@@ -482,7 +623,7 @@ func (g *Gateway) liveRuntime() runtimeSnapshot {
 	return runtimeSnapshotFromConfig(g.cfg)
 }
 
-func (g *Gateway) newUpstreamTransport(responseTimeout time.Duration) *http.Transport {
+func (g *Gateway) newUpstreamTransport(responseTimeout time.Duration, insecureSkipVerify bool) *http.Transport {
 	transport := &http.Transport{
 		Proxy:                 nil,
 		ForceAttemptHTTP2:     true,
@@ -495,7 +636,7 @@ func (g *Gateway) newUpstreamTransport(responseTimeout time.Duration) *http.Tran
 		ExpectContinueTimeout: time.Second,
 		ReadBufferSize:        32 << 10,
 		WriteBufferSize:       32 << 10,
-		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: insecureSkipVerify},
 	}
 	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		dialer := &net.Dialer{Timeout: g.liveRuntime().DialTimeout, KeepAlive: 30 * time.Second}
@@ -536,11 +677,30 @@ func (g *Gateway) applyRuntimeConfig(next Config) {
 	g.limiter.UpdateLimits(next.MaxConcurrent, next.MaxConcurrentPerIP)
 	g.bandwidth.SetLimit(next.MaxDownloadBPSPerIP)
 	g.resolver.SetTTL(next.DNSCacheTTL)
+	if g.imageCache != nil {
+		g.imageCache.Configure(next.ImageCacheEnabled, next.ImageCacheMaxMB, next.ImageCacheTTLSeconds)
+	}
 	if g.transport != nil && next.ResponseTimeout != prev.ResponseTimeout {
-		old := g.transport.Swap(g.newUpstreamTransport(next.ResponseTimeout))
+		old := g.transport.Swap(g.newUpstreamTransport(next.ResponseTimeout, false))
 		if old != nil {
 			old.CloseIdleConnections()
 		}
+		oldInsecure := g.transport.SwapInsecure(g.newUpstreamTransport(next.ResponseTimeout, true))
+		if oldInsecure != nil {
+			oldInsecure.CloseIdleConnections()
+		}
+	}
+}
+
+// BeginShutdown closes long-lived controller SSE streams before http.Server.Shutdown
+// so connected edge agents release immediately instead of hitting the shutdown timeout.
+func (g *Gateway) BeginShutdown() {
+	if g == nil {
+		return
+	}
+	g.closing.Store(true)
+	if g.cluster != nil {
+		g.cluster.CloseSSE()
 	}
 }
 
@@ -698,12 +858,14 @@ func (g *Gateway) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		rt := g.liveRuntime()
 		agentRestricted := false
 		var healthDomainWAF []*compiledWAFRule
+		var healthDomain *agentDomainRuntime
 		if g.cfg.Role == RoleAgent {
-			domRT, _, _, domWAF, matched, enforced := g.matchAssignedDomain(request, rt)
+			foundDom, domRT, _, _, domWAF, matched, enforced := g.matchAssignedDomainWithRuntime(request, rt)
 			if enforced {
 				if matched {
 					rt = domRT
 					healthDomainWAF = domWAF
+					healthDomain = foundDom
 				} else {
 					agentRestricted = true
 				}
@@ -729,6 +891,46 @@ func (g *Gateway) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 				"version":              normalizedVersion(Version),
 				"public_base_url":      publicBaseURL,
 				"has_default_upstream": rt.DefaultUpstream != nil,
+				"http3":                g.HTTP3Active(),
+			}
+			if g.cfg.Role != RoleController {
+				liveDomain := normalizeHost(stripHostPort(request.Host))
+				if liveDomain == "" && rt.PublicBaseURL != nil {
+					liveDomain = normalizeHost(rt.PublicBaseURL.Hostname())
+				}
+				var downBPS, upBPS, downTotal, upTotal, activeReqs int64
+				watching := 0
+				if healthDomain != nil && healthDomain.Stats != nil {
+					ds := healthDomain.Stats.Snapshot()
+					downBPS = ds.DownloadBPS
+					upBPS = ds.UploadBPS
+					downTotal = ds.DownloadTotal
+					upTotal = ds.UploadTotal
+					activeReqs = ds.ActiveRequests
+					if g.playback != nil {
+						watching = g.playback.ActiveCountForDomain(healthDomain.ID)
+					}
+				} else {
+					snap := g.meter.Snapshot(g.active.Load())
+					downBPS = snap.DownloadBPS
+					upBPS = snap.UploadBPS
+					downTotal = snap.DownloadTotal
+					upTotal = snap.UploadTotal
+					activeReqs = snap.ActiveRequests
+					if g.playback != nil {
+						watching = g.playback.ActiveCountForDomain("")
+					}
+				}
+				payload["live"] = map[string]any{
+					"domain":          liveDomain,
+					"download_bps":    downBPS,
+					"upload_bps":      upBPS,
+					"download_total":  downTotal,
+					"upload_total":    upTotal,
+					"active_requests": activeReqs,
+					"watching_count":  watching,
+					"uptime_seconds":  max(int64(0), int64(time.Since(g.started).Seconds())),
+				}
 			}
 			if g.agent != nil {
 				nodeID, nodeName, rev, _ := g.agent.Status()
@@ -748,10 +950,13 @@ func (g *Gateway) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 			}
 			if g.cfg.Role != RoleController {
 				client := rt.clientIP(request)
-				if geoBlocked, geoCountry, geoMessage := g.evaluateHomepageGeoBlock(request, client, healthDomainWAF, rt); geoBlocked {
+				if geoBlocked, geoCountry, geoRegion, geoMessage := g.evaluateHomepageGeoBlock(request, client, healthDomainWAF, rt); geoBlocked {
 					payload["geo_blocked"] = true
 					if geoCountry != "" {
 						payload["geo_country"] = geoCountry
+					}
+					if geoRegion != "" {
+						payload["geo_region"] = geoRegion
 					}
 					if geoMessage != "" {
 						payload["geo_message"] = geoMessage
@@ -787,8 +992,10 @@ func (g *Gateway) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	activeBandwidth := g.bandwidth
 	var domLim *requestLimiter
 	var domainWAFRules []*compiledWAFRule
+	var activeDomainID string
+	var activeDomainStats *domainTrafficCounter
 	if g.cfg.Role == RoleAgent {
-		domRT, domBW, matchedLim, domWAF, matched, enforced := g.matchAssignedDomain(request, rt)
+		foundDom, domRT, domBW, matchedLim, domWAF, matched, enforced := g.matchAssignedDomainWithRuntime(request, rt)
 		if enforced && !matched {
 			g.blocked.Add(1)
 			writeGatewayError(writer, http.StatusMisdirectedRequest, "domain is not assigned to this edge node")
@@ -806,6 +1013,14 @@ func (g *Gateway) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		if matchedLim != nil {
 			domLim = matchedLim
 		}
+		if foundDom != nil {
+			activeDomainID = foundDom.ID
+			activeDomainStats = foundDom.Stats
+		}
+	}
+	ingressScope := normalizeHost(stripHostPort(request.Host))
+	if ingressScope == "" && rt.PublicBaseURL != nil {
+		ingressScope = normalizeHost(rt.PublicBaseURL.Hostname())
 	}
 	var trustedPublicHosts []string
 	if rt.PublicBaseURL != nil {
@@ -843,7 +1058,7 @@ func (g *Gateway) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 			return
 		}
 		target = defaultTarget(defaultUpstream, request.URL)
-	} else if !g.authorizeDynamicTargetWithRuntime(rt, target, expires, signature) {
+	} else if !g.authorizeDynamicTargetWithRuntime(rt, ingressScope, target, expires, signature) {
 		g.blocked.Add(1)
 		writeGatewayError(writer, http.StatusForbidden, "target is not allowed")
 		return
@@ -863,6 +1078,11 @@ func (g *Gateway) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 	allowed, quotaRule := policy.evaluateAt(target, policyCheckedAt)
+	if !allowed && rt.ProxyMode == domainProxyModeStandard && policy != nil && policy.Mode == proxyModeWhitelist && policy.scheduleAllows(policyCheckedAt) {
+		// Fixed-backend standard mode authorizes its configured DefaultUpstream and
+		// any HMAC-signed 302 media streams even when universal Emby whitelist is enabled.
+		allowed = true
+	}
 	if !allowed {
 		g.blocked.Add(1)
 		g.recordPolicyBlock(telemetryEvent{
@@ -913,28 +1133,11 @@ func (g *Gateway) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		writeGatewayError(writer, http.StatusForbidden, "playback session terminated by administrator")
 		return
 	}
-	g.active.Add(1)
-	defer g.active.Add(-1)
-	var requestContext context.Context
-	var cancelRequest context.CancelFunc
-	if policy.ScheduleEnabled {
-		if open, closesAt := policy.scheduleStatus(policyCheckedAt); open && !closesAt.IsZero() {
-			requestContext, cancelRequest = context.WithDeadline(request.Context(), closesAt)
-		}
-	}
-	if requestContext == nil {
-		requestContext, cancelRequest = context.WithCancel(request.Context())
-	}
-	defer cancelRequest()
-	path := target.EscapedPath()
-	if path == "" {
-		path = "/"
-	}
-	flow := g.connections.StartForIdentity(cancelRequest, client, request.Method, target.Host, normalizeHost(target.Hostname()), path, resourceCategory(path), request.UserAgent(), device.ID, device.ClientName)
-	flow.deviceName = device.DeviceName
-	defer g.connections.Finish(flow)
-	request = request.WithContext(requestContext)
 
+	reqPath := target.EscapedPath()
+	if reqPath == "" {
+		reqPath = "/"
+	}
 	publicCfg := g.cfg
 	publicCfg.PublicBaseURL = rt.PublicBaseURL
 	publicCfg.TrustProxyHeaders = rt.TrustProxyHeaders
@@ -944,31 +1147,33 @@ func (g *Gateway) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		writeGatewayError(writer, http.StatusBadRequest, "invalid public proxy URL")
 		return
 	}
-	dialAddresses, err := g.resolver.ResolveWithMode(request.Context(), target, rt.UpstreamIPMode)
-	if err != nil {
-		g.blocked.Add(1)
-		log.Printf("target resolve blocked host=%s err=%v", target.Hostname(), err)
-		writeGatewayError(writer, http.StatusForbidden, "target resolution blocked")
-		return
+
+	requestContext, cancelRequest := context.WithCancel(request.Context())
+	defer cancelRequest()
+	path := reqPath
+	insecureTLS := rt.UpstreamInsecureTLS && rt.ProxyMode == domainProxyModeStandard && rt.DefaultUpstream != nil && sameOrigin(target, rt.DefaultUpstream)
+	upstreamBasePath := ""
+	if rt.DefaultUpstream != nil && sameOrigin(target, rt.DefaultUpstream) {
+		upstreamBasePath = strings.TrimRight(rt.DefaultUpstream.EscapedPath(), "/")
 	}
-	passIP := rt.PassClientIP
-	disableCache := rt.DisableCache
 	embyToken, embyTokenHash, embyUserID := extractEmbyRequestCredentials(request, target)
 	pbMeta := playbackRequestMeta{
-		ClientIP:      client,
-		DeviceID:      device.ID,
-		DeviceName:    device.DeviceName,
-		ClientName:    device.ClientName,
-		UpstreamHost:  target.Host,
-		Scheme:        target.Scheme,
-		Path:          path,
-		RawQuery:      target.RawQuery,
-		Token:         embyToken,
-		TokenHash:     embyTokenHash,
-		UserID:        embyUserID,
-		DialAddresses: dialAddresses,
-		Flow:          flow,
+		ClientIP:            client,
+		DeviceID:            device.ID,
+		DeviceName:          device.DeviceName,
+		ClientName:          device.ClientName,
+		IngressDomainID:     activeDomainID,
+		UpstreamHost:        target.Host,
+		Scheme:              target.Scheme,
+		Path:                path,
+		RawQuery:            target.RawQuery,
+		Token:               embyToken,
+		TokenHash:           embyTokenHash,
+		UserID:              embyUserID,
+		UpstreamInsecureTLS: insecureTLS,
+		UpstreamBasePath:    upstreamBasePath,
 	}
+	var authUsername string
 	var playingReportBody []byte
 	if g.playback != nil {
 		if request.Method == http.MethodPost && request.Body != nil && request.Body != http.NoBody {
@@ -979,8 +1184,81 @@ func (g *Gateway) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 					Reader: io.MultiReader(bytes.NewReader(peek), request.Body),
 					Closer: request.Body,
 				}
+			} else if isEmbyAuthenticateByNamePath(path) {
+				peek, _ := io.ReadAll(io.LimitReader(request.Body, playbackPeekBodyLimit))
+				authUsername = extractEmbyAuthenticateUsername(peek)
+				request.Body = &combinedReadCloser{
+					Reader: io.MultiReader(bytes.NewReader(peek), request.Body),
+					Closer: request.Body,
+				}
 			}
 		}
+		if banned, _ := g.playback.CheckRequestUserBan(pbMeta, authUsername); banned {
+			g.blocked.Add(1)
+			g.recordPolicyBlock(telemetryEvent{
+				Timestamp: time.Now(), ClientIP: client, Host: target.Host, Scheme: target.Scheme, Method: request.Method,
+				DeviceID: device.ID, DeviceName: device.DeviceName, ClientName: device.ClientName,
+				Path: path, Category: "user-banned", Status: http.StatusForbidden,
+			})
+			writeGatewayError(writer, http.StatusForbidden, "user is banned by administrator")
+			return
+		}
+	}
+
+	g.active.Add(1)
+	defer g.active.Add(-1)
+	if activeDomainStats != nil {
+		activeDomainStats.AddActive(1)
+		defer activeDomainStats.AddActive(-1)
+	}
+	flow := g.connections.StartForIdentity(cancelRequest, client, request.Method, target.Host, normalizeHost(target.Hostname()), path, resourceCategory(path), request.UserAgent(), device.ID, device.ClientName)
+	flow.deviceName = device.DeviceName
+	defer g.connections.Finish(flow)
+	pbMeta.Flow = flow
+	request = request.WithContext(requestContext)
+
+	var imageCacheKey string
+	if !insecureTLS && g.imageCache != nil && rt.ImageCacheEnabled && (request.Method == http.MethodGet || request.Method == http.MethodHead) && strings.TrimSpace(request.Header.Get("Range")) == "" && isCacheableEmbyImagePath(reqPath) {
+		isUserPath := strings.Contains(strings.ToLower(reqPath), "/users/")
+		if !isUserPath || (request.Header.Get("Authorization") == "" && request.Header.Get("Cookie") == "") {
+			imageCacheKey = embyImageCacheKey(target, request.Header.Get("Accept"))
+		}
+		if imageCacheKey != "" {
+			if entry, hit := g.imageCache.GetNoStats(imageCacheKey, time.Now()); hit {
+				// Reconcile hit stats below after checking whether 304 Not Modified or HEAD.
+				hitWriter := &accessResponseWriter{
+					ResponseWriter: writer, meter: g.meter, flow: flow, domainStats: activeDomainStats, clientIP: client,
+					bandwidth: activeBandwidth, quota: quota, context: requestContext,
+				}
+				stopHitAbort := context.AfterFunc(requestContext, hitWriter.AbortWrite)
+				notMod := writeCachedImageResponse(hitWriter, request, entry, rt.ImageCacheTTL, request.Header.Get("Origin"), publicBase)
+				stopHitAbort()
+				hitWriter.DisableWriteAbort()
+				if notMod && request.Method != http.MethodHead {
+					g.imageCache.hits.Add(1)
+					g.imageCache.RecordNotModified(int64(len(entry.body)))
+				} else if !notMod && request.Method != http.MethodHead {
+					g.imageCache.hits.Add(1)
+					g.imageCache.savedBytes.Add(int64(len(entry.body)))
+				} else {
+					g.imageCache.hits.Add(1)
+				}
+				return
+			}
+		}
+	}
+
+	dialAddresses, err := g.resolver.ResolveWithMode(request.Context(), target, rt.UpstreamIPMode)
+	if err != nil {
+		g.blocked.Add(1)
+		log.Printf("target resolve blocked host=%s err=%v", target.Hostname(), err)
+		writeGatewayError(writer, http.StatusForbidden, "target resolution blocked")
+		return
+	}
+	pbMeta.DialAddresses = dialAddresses
+	passIP := rt.PassClientIP
+	disableCache := rt.DisableCache
+	if g.playback != nil {
 		if request.Method == http.MethodGet {
 			streamItemID, needLookup, blocked := g.playback.ObserveStreamStart(pbMeta)
 			if blocked {
@@ -999,15 +1277,22 @@ func (g *Gateway) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		}
 	}
 	info := &targetInfo{
-		URL:               target,
-		Dynamic:           dynamic,
-		PublicBase:        publicBase,
-		ClientOrigin:      request.Header.Get("Origin"),
-		DialAddresses:     dialAddresses,
-		PassClientIP:      &passIP,
+		URL:                 target,
+		Dynamic:             dynamic,
+		ProxyMode:           rt.ProxyMode,
+		IngressScope:        ingressScope,
+		PublicBase:          publicBase,
+		ClientOrigin:        request.Header.Get("Origin"),
+		DialAddresses:       dialAddresses,
+		UpstreamInsecureTLS: insecureTLS,
+		PassClientIP:        &passIP,
 		DisableCache:      &disableCache,
 		DefaultUpstream:   rt.DefaultUpstream,
 		RewriteMaxBytes:   rt.RewriteMaxBytes,
+		ImageCacheKey:     imageCacheKey,
+		ImageCacheTTL:     rt.ImageCacheTTL,
+		RedirectMode:      rt.RedirectMode,
+		RedirectPatterns:  rt.RedirectPatterns,
 		PlaybackMeta:      pbMeta,
 		PlayingReportBody: playingReportBody,
 	}
@@ -1015,15 +1300,20 @@ func (g *Gateway) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	started := time.Now()
 	var uploadCounter *countingReadCloser
 	if request.Body != nil && request.Body != http.NoBody {
-		uploadCounter = &countingReadCloser{ReadCloser: request.Body, meter: g.meter, flow: flow}
+		uploadCounter = &countingReadCloser{ReadCloser: request.Body, meter: g.meter, flow: flow, domainStats: activeDomainStats}
 		request.Body = uploadCounter
 	}
 	loggingWriter := &accessResponseWriter{
-		ResponseWriter: writer, meter: g.meter, flow: flow, clientIP: client,
+		ResponseWriter: writer, meter: g.meter, flow: flow, domainStats: activeDomainStats, clientIP: client,
 		bandwidth: activeBandwidth, quota: quota, context: request.Context(),
 	}
 	proxiedRequest := request.WithContext(context.WithValue(request.Context(), targetContextKey{}, info))
+	stopAbort := context.AfterFunc(requestContext, loggingWriter.AbortWrite)
 	defer g.finalizeProxyRequest(request, target, path, client, started, loggingWriter, flow, pbMeta)
+	defer func() {
+		stopAbort()
+		loggingWriter.DisableWriteAbort()
+	}()
 	g.proxy.ServeHTTP(loggingWriter, proxiedRequest)
 }
 
@@ -1058,13 +1348,15 @@ func (g *Gateway) evaluateIngressAccess(
 			}
 		}
 		country := ""
+		region := ""
 		if needsGeo {
-			country = g.resolveClientCountryWithRuntime(request, client, rt)
+			country, region = g.resolveClientGeoWithRuntime(request, client, rt)
 		}
 		wafCtx := wafEvalContext{
 			TargetHost:  targetHost,
 			ClientIP:    client,
 			CountryCode: country,
+			Region:      region,
 			Path:        targetPath,
 			RawQuery:    rawQuery,
 			UserAgent:   request.UserAgent(),
@@ -1077,7 +1369,7 @@ func (g *Gateway) evaluateIngressAccess(
 		}
 		if decision.Blocked {
 			g.blocked.Add(1)
-			if needsGeo && country == "" && g.geo != nil {
+			if needsGeo && (country == "" || (country == "CN" && region == "")) && g.geo != nil {
 				g.geo.ObserveClient(client)
 			}
 			status := decision.StatusCode
@@ -1181,7 +1473,7 @@ func (g *Gateway) evaluateHomepageGeoBlock(
 	client string,
 	domainWAFRules []*compiledWAFRule,
 	rt runtimeSnapshot,
-) (bool, string, string) {
+) (bool, string, string, string) {
 	var globalWAF []*compiledWAFRule
 	if ptr := g.globalWAFRules.Load(); ptr != nil {
 		globalWAF = *ptr
@@ -1206,23 +1498,23 @@ func (g *Gateway) evaluateHomepageGeoBlock(
 		}
 	}
 	if !needsGeo {
-		return false, "", ""
+		return false, "", "", ""
 	}
-	country := g.resolveClientCountryWithRuntime(request, client, rt)
-	if country == "" && g.geo != nil {
+	country, region := g.resolveClientGeoWithRuntime(request, client, rt)
+	if (country == "" || (country == "CN" && region == "")) && g.geo != nil {
 		g.geo.ObserveClient(client)
 	}
 	now := time.Now()
-	if decision := evaluateWAFRulesGeoOnly(globalWAF, country, client, now); decision.Blocked {
-		return true, country, decision.Message
+	if decision := evaluateWAFRulesGeoOnly(globalWAF, country, region, client, now); decision.Blocked {
+		return true, country, region, decision.Message
 	}
-	if decision := evaluateWAFRulesGeoOnly(domainWAFRules, country, client, now); decision.Blocked {
-		return true, country, decision.Message
+	if decision := evaluateWAFRulesGeoOnly(domainWAFRules, country, region, client, now); decision.Blocked {
+		return true, country, region, decision.Message
 	}
 	if hasPolicyGeo && !policy.ClientAccess.AllowsCountry(country) {
-		return true, country, "region is blocked by access policy"
+		return true, country, region, "region is blocked by access policy"
 	}
-	return false, "", ""
+	return false, "", "", ""
 }
 
 func (g *Gateway) resolveClientCountry(request *http.Request, clientIP string) string {
@@ -1230,30 +1522,45 @@ func (g *Gateway) resolveClientCountry(request *http.Request, clientIP string) s
 }
 
 func (g *Gateway) resolveClientCountryWithRuntime(request *http.Request, clientIP string, rt runtimeSnapshot) string {
+	country, _ := g.resolveClientGeoWithRuntime(request, clientIP, rt)
+	return country
+}
+
+func (g *Gateway) resolveClientGeoWithRuntime(request *http.Request, clientIP string, rt runtimeSnapshot) (string, string) {
+	var cachedCountry, cachedRegion string
+	normalized := normalizeTelemetryClientIP(clientIP)
+	if normalized != "" {
+		if table := g.ipCountries.Load(); table != nil {
+			cachedCountry = strings.ToUpper(strings.TrimSpace((*table)[normalized]))
+		}
+		if rTable := g.ipRegions.Load(); rTable != nil {
+			cachedRegion = strings.TrimSpace((*rTable)[normalized])
+		}
+		if (cachedCountry == "" || (cachedCountry == "CN" && cachedRegion == "")) && g.telemetry != nil {
+			ctx := context.Background()
+			if request != nil {
+				ctx = request.Context()
+			}
+			if loc, found, err := g.telemetry.cachedGeo(ctx, normalized); err == nil && found {
+				if cachedCountry == "" && loc.CountryCode != "" {
+					cachedCountry = strings.ToUpper(strings.TrimSpace(loc.CountryCode))
+				}
+				if cachedRegion == "" && loc.Region != "" {
+					cachedRegion = strings.TrimSpace(loc.Region)
+				}
+			}
+		}
+	}
 	if rt.TrustProxyHeaders && request != nil && isTrustedProxyPeer(request.RemoteAddr, rt.TrustedProxyCIDRs) && (rt.RealIPHeader == "" || strings.EqualFold(rt.RealIPHeader, "CF-Connecting-IP")) {
 		if cf := strings.ToUpper(strings.TrimSpace(request.Header.Get("CF-IPCountry"))); len(cf) == 2 && cf != "XX" && cf != "T1" {
-			return cf
+			region := ""
+			if cachedRegion != "" && (cachedCountry == "" || cachedCountry == cf) {
+				region = cachedRegion
+			}
+			return cf, region
 		}
 	}
-	normalized := normalizeTelemetryClientIP(clientIP)
-	if normalized == "" {
-		return ""
-	}
-	if table := g.ipCountries.Load(); table != nil {
-		if code := (*table)[normalized]; code != "" {
-			return code
-		}
-	}
-	if g.telemetry != nil {
-		ctx := context.Background()
-		if request != nil {
-			ctx = request.Context()
-		}
-		if loc, found, err := g.telemetry.cachedGeo(ctx, normalized); err == nil && found && loc.CountryCode != "" {
-			return strings.ToUpper(strings.TrimSpace(loc.CountryCode))
-		}
-	}
-	return ""
+	return cachedCountry, cachedRegion
 }
 
 func (g *Gateway) terminatePlaybackSession(sessionKey, flowID string) int {
@@ -1356,10 +1663,13 @@ func (g *Gateway) finalizeProxyRequest(request *http.Request, target *url.URL, p
 }
 
 func (g *Gateway) authorizeDynamicTarget(target *url.URL, expires, signature string) bool {
-	return g.authorizeDynamicTargetWithRuntime(g.liveRuntime(), target, expires, signature)
+	return g.authorizeDynamicTargetWithRuntime(g.liveRuntime(), "", target, expires, signature)
 }
 
-func (g *Gateway) authorizeDynamicTargetWithRuntime(rt runtimeSnapshot, target *url.URL, expires, signature string) bool {
+func (g *Gateway) authorizeDynamicTargetWithRuntime(rt runtimeSnapshot, ingressScope string, target *url.URL, expires, signature string) bool {
+	if rt.ProxyMode == domainProxyModeStandard {
+		return ingressScope != "" && expires != "" && signature != "" && g.liveSigner().VerifyScoped(ingressScope, target, expires, signature)
+	}
 	for _, pattern := range rt.AllowedUpstreams {
 		if pattern.Matches(target) {
 			return true
@@ -1421,6 +1731,10 @@ func (g *Gateway) rewriteRequest(proxyRequest *httputil.ProxyRequest) {
 		}
 	}
 	headers.Del("Accept-Encoding")
+	if info.ImageCacheKey != "" {
+		headers.Del("If-None-Match")
+		headers.Del("If-Modified-Since")
+	}
 	stripCookieFromHeader(headers, adminCookieName)
 	headers.Set("Host", target.Host)
 	if headers.Get("Origin") != "" {
@@ -1585,14 +1899,38 @@ func (p *byteBufferPool) Put(buffer []byte) {
 
 type accessResponseWriter struct {
 	http.ResponseWriter
-	status    int
-	bytes     int64
-	meter     *rateMeter
-	flow      *connectionFlow
-	clientIP  string
+	status      int
+	bytes       int64
+	meter       *rateMeter
+	flow        *connectionFlow
+	domainStats *domainTrafficCounter
+	clientIP    string
 	bandwidth *bandwidthLimiter
 	quota     *domainQuotaAccount
 	context   context.Context
+	ctrlMu    sync.Mutex
+	ctrlDone  bool
+}
+
+func (w *accessResponseWriter) AbortWrite() {
+	if w == nil {
+		return
+	}
+	w.ctrlMu.Lock()
+	defer w.ctrlMu.Unlock()
+	if w.ctrlDone || w.ResponseWriter == nil {
+		return
+	}
+	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Unix(1, 0))
+}
+
+func (w *accessResponseWriter) DisableWriteAbort() {
+	if w == nil {
+		return
+	}
+	w.ctrlMu.Lock()
+	w.ctrlDone = true
+	w.ctrlMu.Unlock()
 }
 
 func (w *accessResponseWriter) Unwrap() http.ResponseWriter {
@@ -1611,11 +1949,16 @@ func (w *accessResponseWriter) Write(data []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
-	written, err := writeMeteredPayload(w.context, w.bandwidth, w.quota, w.clientIP, data, w.ResponseWriter.Write)
+	written, err := writeMeteredPayload(w.context, w.bandwidth, w.quota, w.clientIP, data, func(chunk []byte) (int, error) {
+		w.flow.BeginWrite()
+		defer w.flow.EndWrite()
+		return w.ResponseWriter.Write(chunk)
+	})
 	w.bytes += int64(written)
 	w.meter.AddDownload(int64(written))
 	w.meter.AddClientDownload(w.clientIP, int64(written))
 	w.flow.AddDownload(int64(written))
+	w.domainStats.AddDownload(int64(written))
 	return written, err
 }
 
@@ -1628,6 +1971,8 @@ func (w *accessResponseWriter) ReadFrom(reader io.Reader) (int64, error) {
 
 func (w *accessResponseWriter) Flush() {
 	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		w.flow.BeginWrite()
+		defer w.flow.EndWrite()
 		flusher.Flush()
 	}
 }
@@ -1637,6 +1982,7 @@ func (w *accessResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if !ok {
 		return nil, nil, fmt.Errorf("response writer does not support hijacking")
 	}
+	w.DisableWriteAbort()
 	if w.status == 0 {
 		w.status = http.StatusSwitchingProtocols
 	}
@@ -1645,7 +1991,7 @@ func (w *accessResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		return nil, nil, err
 	}
 	metered := &meteredConn{
-		Conn: connection, meter: w.meter, flow: w.flow, clientIP: w.clientIP,
+		Conn: connection, meter: w.meter, flow: w.flow, domainStats: w.domainStats, clientIP: w.clientIP,
 		bandwidth: w.bandwidth, quota: w.quota, context: w.context,
 	}
 	return metered, bufio.NewReadWriter(buffered.Reader, bufio.NewWriter(metered)), nil

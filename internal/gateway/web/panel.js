@@ -42,11 +42,14 @@
     connectionsQuery: '',
     watchingActive: [],
     watchingHistory: [],
+    watchingBans: [],
     watchingSummary: null,
+    banDraftServerName: '',
     watchingQuery: '',
     watchingPromise: null,
     lastWatchingCount: -1,
     lastWatchingRefresh: 0,
+    lastImageCacheRefresh: 0,
     role: 'standalone',
     publicPortalEnabled: true,
     nodeScope: '',
@@ -65,13 +68,16 @@
     domainsSummary: null,
     domainsCFEnabled: false,
     domainsCFRoot: '',
+    domainsCFZones: [],
     domainsAxisNowEnabled: false,
     domainsAxisNowProviderType: '',
     domainsAxisNowDefaultZone: '',
     domainsAxisNowProviders: [],
+    domainsAxisNowAccounts: [],
     domainsQuery: '',
     domainsFilter: 'all',
     domainEditingID: null,
+    domainPublicVisibleTouched: false,
     domainBoundNodeIDs: [],
     domainBoundWAFIDs: [],
     domainNodeSpeeds: {},
@@ -93,6 +99,8 @@
     auditEntries: [],
     auditFilter: 'all',
     auditQuery: '',
+    watchingAccountPeriod: '7d',
+    watchingAccounts: [],
     requestPage: 1,
     requestPageSize: 20,
     requestStatus: '',
@@ -105,6 +113,7 @@
     cloudflareDNS: null,
     cloudflareFailoverDraft: [],
     axisnowDNS: null,
+    axisnowAccountEditingID: null,
     axisnowMeta: null,
     dnsHubTab: 'profiles',
     smartDNSProfiles: [],
@@ -192,6 +201,11 @@
     'emby_health.server.delete': '删除监测服务器',
     'emby_health.server.check': '手动探测 Emby',
     'connection.terminate': '断开实时连接',
+    'playback.terminate': '断开正在播放流',
+    'playback.terminate_user': '踢出 Emby 账号全部连接',
+    'playback.ban_user': '封禁 Emby 用户',
+    'playback.unban_user': '解封 Emby 用户',
+    'cache.purge': '清空 Emby 封面边缘缓存',
     'telegram.settings': '修改 Telegram 配置',
     'telegram.test': '测试 Telegram 发送',
     'turnstile.settings': '修改 Turnstile 配置',
@@ -229,6 +243,10 @@
     'dns.failover': 'DNS 故障自动切线',
     'axisnow_dns.update': '修改 AxisNow 智能 DNS 配置',
     'axisnow_dns.sync': '手动同步 AxisNow 智能 DNS',
+    'axisnow.account_create': '添加 AxisNow 账户',
+    'axisnow.account_update': '更新 AxisNow 账户',
+    'axisnow.account_delete': '删除 AxisNow 账户',
+    'axisnow.account_test': '测试 AxisNow 账户连通',
     'dns.smart_switch': '智能 DNS 线路自动切换',
     'smart_dns_profile.create': '创建智能分流方案',
     'smart_dns_profile.update': '更新智能分流方案',
@@ -259,6 +277,33 @@
       axisnow_smart: 'AxisNow 智能分流'
     };
     return labels[mode] || mode || '手动解析';
+  }
+
+  function matchCFZoneForHost(host) {
+    const base = String(host || '').trim().toLowerCase().replace(/^\*\./, '');
+    if (!base) return '';
+    const candidates = (Array.isArray(state.domainsCFZones) ? state.domainsCFZones : [])
+      .map((z) => String(z?.name || z || '').trim().toLowerCase())
+      .filter(Boolean);
+    if (!candidates.length && state.domainsCFRoot) {
+      candidates.push(String(state.domainsCFRoot).trim().toLowerCase());
+    }
+    let best = '';
+    candidates.forEach((zoneName) => {
+      if ((base === zoneName || base.endsWith(`.${zoneName}`)) && zoneName.length > best.length) {
+        best = zoneName;
+      }
+    });
+    return best;
+  }
+
+  function formatCFZonesSummary(zones = state.domainsCFZones, fallbackRoot = state.domainsCFRoot) {
+    const names = (Array.isArray(zones) ? zones : [])
+      .map((z) => String(z?.name || z || '').trim())
+      .filter(Boolean);
+    if (!names.length) return fallbackRoot || '自动区域';
+    if (names.length === 1) return names[0];
+    return `${names[0]} 等 ${names.length} 个区域`;
   }
 
   /* -------------------- Formatting & DOM Helpers -------------------- */
@@ -527,7 +572,8 @@
       pop.append(btn);
     });
 
-    document.body.append(pop);
+    const hostDialog = ctx.select.closest('dialog[open]');
+    (hostDialog || document.body).append(pop);
     cselectState.active = ctx;
     cselectState.popover = pop;
     cselectState.focusedIndex = selectedEnabledIdx >= 0 ? selectedEnabledIdx : 0;
@@ -2945,12 +2991,35 @@
     refreshIcons();
   }
 
+  function normalizeBanHostKey(host) {
+    const raw = String(host || '').trim().toLowerCase();
+    if (!raw || raw === '*') return '*';
+    if (raw.endsWith(':443')) return raw.slice(0, -4);
+    if (raw.endsWith(':80')) return raw.slice(0, -3);
+    return raw;
+  }
+
+  function findMatchingBan(userName, upstreamHost) {
+    const targetUser = String(userName || '').trim().toLowerCase();
+    if (!targetUser) return null;
+    const targetHost = normalizeBanHostKey(upstreamHost);
+    const list = Array.isArray(state.watchingBans) ? state.watchingBans : [];
+    return list.find((b) => {
+      if (String(b.user_name || '').trim().toLowerCase() !== targetUser) return false;
+      const bh = normalizeBanHostKey(b.upstream_host);
+      if (targetHost === '*') return bh === '*';
+      return bh === '*' || bh === targetHost;
+    }) || null;
+  }
+
   function renderWatching(payload) {
     const active = Array.isArray(payload?.active) ? payload.active : [];
     const history = Array.isArray(payload?.history) ? payload.history : [];
+    const bans = Array.isArray(payload?.bans) ? payload.bans : (Array.isArray(state.watchingBans) ? state.watchingBans : []);
     const summary = payload?.summary || { watching_count: active.length, unique_users: active.length, total_download_bps: 0, history_24h: 0 };
     state.watchingActive = active;
     state.watchingHistory = history;
+    state.watchingBans = bans;
     state.watchingSummary = summary;
     state.lastWatchingCount = active.length;
 
@@ -3058,7 +3127,7 @@
           viewer.append(srvItem);
           card.append(viewer);
 
-          // Footer speed + terminate action
+          // Footer speed + terminate / ban actions
           const foot = el('div', 'watching-card-foot');
           const spd = el('div', 'watching-speed-group');
           spd.append(
@@ -3066,15 +3135,38 @@
             el('span', '', `已播 ${formatBytes(s.bytes_out)}`)
           );
           foot.append(spd);
+          const actWrap = el('div', 'watching-card-actions');
+          if (s.user_name) {
+            const matchedBan = findMatchingBan(s.user_name, s.upstream_host);
+            if (matchedBan) {
+              const unbanBtn = el('button', 'btn btn-ghost btn-sm');
+              unbanBtn.type = 'button';
+              unbanBtn.innerHTML = '<i data-lucide="shield-off"></i><span>解封</span>';
+              unbanBtn.addEventListener('click', () => unbanPlaybackUser(matchedBan, unbanBtn));
+              actWrap.append(unbanBtn);
+            } else {
+              const banBtn = el('button', 'btn btn-ghost btn-sm');
+              banBtn.type = 'button';
+              banBtn.title = `封禁「${s.user_name}」访问 ${s.emby_server_name || s.upstream_host || '服务器'}`;
+              banBtn.innerHTML = '<i data-lucide="ban"></i><span>封禁</span>';
+              banBtn.addEventListener('click', () => openBanUserDialog({
+                userName: s.user_name,
+                upstreamHost: s.upstream_host,
+                embyServerName: s.emby_server_name || ''
+              }));
+              actWrap.append(banBtn);
+            }
+          }
           if (s.session_key || s.flow_id) {
             const stopBtn = el('button', 'btn btn-danger-soft btn-sm');
             stopBtn.type = 'button';
             stopBtn.innerHTML = '<i data-lucide="square"></i><span>断开播放</span>';
             stopBtn.addEventListener('click', () => terminatePlaybackSession(s, stopBtn));
-            foot.append(stopBtn);
-          } else {
-            foot.append(el('span', 'field-hint', `活跃 ${relativeTime(s.last_seen_at)}`));
+            actWrap.append(stopBtn);
+          } else if (!actWrap.childElementCount) {
+            actWrap.append(el('span', 'field-hint', `活跃 ${relativeTime(s.last_seen_at)}`));
           }
+          foot.append(actWrap);
           card.append(foot);
           frag.append(card);
         });
@@ -3145,30 +3237,170 @@
           const timeCell = el('td', 'num-col cell-secondary mono', relativeTime(h.last_seen_at));
           timeCell.title = formatTime(h.last_seen_at);
 
-          row.append(mediaCell, viewerCell, specCell, nodeCell, statCell, timeCell);
+          const actCell = el('td', 'actions-col');
+          const actGroup = el('div', 'row-actions');
+          if (h.user_name) {
+            const matchedBan = findMatchingBan(h.user_name, h.upstream_host);
+            if (matchedBan) {
+              const unbanBtn = el('button', 'btn btn-ghost btn-sm', '解封');
+              unbanBtn.type = 'button';
+              unbanBtn.addEventListener('click', () => unbanPlaybackUser(matchedBan, unbanBtn));
+              actGroup.append(unbanBtn);
+            } else {
+              const banBtn = el('button', 'btn btn-danger-soft btn-sm', '封禁');
+              banBtn.type = 'button';
+              banBtn.addEventListener('click', () => openBanUserDialog({
+                userName: h.user_name,
+                upstreamHost: h.upstream_host,
+                embyServerName: h.emby_server_name || ''
+              }));
+              actGroup.append(banBtn);
+            }
+          } else {
+            actGroup.append(el('span', 'cell-secondary', '—'));
+          }
+          actCell.append(actGroup);
+
+          row.append(mediaCell, viewerCell, specCell, nodeCell, statCell, timeCell, actCell);
           frag.append(row);
         });
         histBody.replaceChildren(frag);
       }
     }
+    renderWatchingBans(bans);
     refreshIcons();
   }
 
   async function refreshWatching() {
     const scope = state.nodeScope || '';
-    if (state.watchingPromise && state.watchingReqScope === scope) return state.watchingPromise;
+    const accPeriod = state.watchingAccountPeriod || '7d';
+    const reqKey = `${scope}|${accPeriod}`;
+    if (state.watchingPromise && state.watchingReqKey === reqKey) return state.watchingPromise;
     const qs = scope ? `?node_id=${encodeURIComponent(scope)}` : '';
-    state.watchingReqScope = scope;
-    const req = api(`/_admin/api/playbacks${qs}`).then((payload) => {
-      if (scope === (state.nodeScope || '')) renderWatching(payload);
+    const accQS = `?period=${encodeURIComponent(accPeriod)}${scope ? `&node_id=${encodeURIComponent(scope)}` : ''}`;
+    state.watchingReqKey = reqKey;
+    const req = Promise.all([
+      api(`/_admin/api/playbacks${qs}`),
+      api(`/_admin/api/playbacks/accounts${accQS}`).catch(() => ({ accounts: [] }))
+    ]).then(([payload, accPayload]) => {
+      if (scope === (state.nodeScope || '')) {
+        renderWatching(payload);
+        if (accPeriod === (state.watchingAccountPeriod || '7d')) {
+          renderWatchingAccounts(accPayload);
+        }
+      }
       return payload;
     });
     state.watchingPromise = req;
     try { return await req; } finally {
       if (state.watchingPromise === req) {
         state.watchingPromise = null;
-        state.watchingReqScope = '';
+        state.watchingReqKey = '';
       }
+    }
+  }
+
+  function renderWatchingAccounts(payload) {
+    const accounts = Array.isArray(payload?.accounts) ? payload.accounts : [];
+    state.watchingAccounts = accounts;
+    const body = document.getElementById('watching-accounts-table');
+    const empty = document.getElementById('watching-accounts-empty');
+    if (!body || !empty) return;
+    const q = (state.watchingQuery || '').trim().toLowerCase();
+    const list = q
+      ? accounts.filter((a) => `${a.user_name || ''} ${a.last_title || ''} ${a.last_client_ip || ''} ${a.last_location || ''}`.toLowerCase().includes(q))
+      : accounts;
+    if (!list.length) {
+      body.replaceChildren();
+      empty.hidden = false;
+      return;
+    }
+    empty.hidden = true;
+    const frag = document.createDocumentFragment();
+    list.forEach((a) => {
+      const row = document.createElement('tr');
+      const nameCell = el('td');
+      const nameStack = el('div', 'cell-stack');
+      nameStack.append(
+        el('span', 'cell-primary', a.user_name),
+        el('span', 'cell-secondary', `活跃于 ${relativeTime(a.last_seen_at)}`)
+      );
+      nameCell.append(nameStack);
+
+      const concCell = el('td');
+      const concRow = el('div', 'cell-meta-row');
+      if (a.active_streams > 0) {
+        concRow.append(el('span', 'badge badge-emerald', `${a.active_streams} 路播放 (${a.active_ip_count || a.active_ips || 0} IP)`));
+      } else {
+        concRow.append(el('span', 'badge', '当前离线'));
+      }
+      concCell.append(concRow);
+
+      const footCell = el('td', 'cell-secondary mono', `${formatNumber(a.unique_devices)} 设备 / ${formatNumber(a.unique_ips)} IP / ${formatNumber(a.sessions)} 次`);
+
+      const lastCell = el('td');
+      const lastStack = el('div', 'cell-stack');
+      lastStack.append(
+        el('span', 'cell-primary', a.last_title || '—'),
+        el('span', 'cell-secondary mono', [a.last_client_name, a.last_location, a.last_client_ip].filter(Boolean).join(' · ') || '—')
+      );
+      lastCell.append(lastStack);
+
+      const statCell = el('td', 'num-col');
+      const statStack = el('div', 'cell-stack');
+      statStack.append(
+        el('span', 'cell-primary mono', formatBytes(a.bytes_out)),
+        el('span', 'cell-secondary mono', `约 ${formatNumber(a.watch_minutes)} 分钟`)
+      );
+      statCell.append(statStack);
+
+      const actCell = el('td', 'actions-col');
+      const actGroup = el('div', 'row-actions');
+      if (a.active_streams > 0) {
+        const kickBtn = el('button', 'btn btn-danger-soft btn-sm', '踢出');
+        kickBtn.type = 'button';
+        kickBtn.addEventListener('click', () => terminateUserSessions(a.user_name, kickBtn));
+        actGroup.append(kickBtn);
+      }
+      const matchedBan = findMatchingBan(a.user_name, a.last_upstream_host || '*');
+      if (matchedBan) {
+        const unbanBtn = el('button', 'btn btn-ghost btn-sm', '解封');
+        unbanBtn.type = 'button';
+        unbanBtn.addEventListener('click', () => unbanPlaybackUser(matchedBan, unbanBtn));
+        actGroup.append(unbanBtn);
+      } else {
+        const banBtn = el('button', 'btn btn-danger-soft btn-sm', '封禁');
+        banBtn.type = 'button';
+        banBtn.addEventListener('click', () => openBanUserDialog({
+          userName: a.user_name,
+          upstreamHost: a.last_upstream_host || '*',
+          embyServerName: a.last_emby_server_name || ''
+        }));
+        actGroup.append(banBtn);
+      }
+      actCell.append(actGroup);
+
+      row.append(nameCell, concCell, footCell, lastCell, statCell, actCell);
+      frag.append(row);
+    });
+    body.replaceChildren(frag);
+  }
+
+  async function terminateUserSessions(userName, button) {
+    const confirmed = await confirmAction({
+      title: '踢出 Emby 账号全部并发流',
+      message: `将断开账号「${userName}」在全网边缘节点上的全部在线推流并拦截重连 60 秒。`,
+      confirmLabel: '确认踢出', icon: 'user-x', danger: true
+    });
+    if (!confirmed) return;
+    button.disabled = true;
+    try {
+      const res = await api('/_admin/api/playbacks/terminate-user', jsonOptions('POST', { user_name: userName }));
+      toast(`已断开「${userName}」共 ${res.terminated || 0} 路播放`);
+      await Promise.all([refreshWatching(), refreshConnections().catch(() => {})]);
+    } catch {
+      button.disabled = false;
+      toast('踢出账号失败', 'error');
     }
   }
 
@@ -3192,6 +3424,151 @@
     } catch (failure) {
       button.disabled = false;
       toast(failure.message === 'playback session not found' || failure.message === 'connection not found' ? '播放流已自然结束' : '断开播放失败', 'error');
+    }
+  }
+
+  function renderWatchingBans(bans) {
+    const list = Array.isArray(bans) ? bans : [];
+    const countEl = document.getElementById('watching-bans-count');
+    if (countEl) countEl.textContent = `${formatNumber(list.length)} 条封禁`;
+    const body = document.getElementById('watching-bans-table');
+    const empty = document.getElementById('watching-bans-empty');
+    if (!body || !empty) return;
+    if (!list.length) {
+      body.replaceChildren();
+      empty.hidden = false;
+      return;
+    }
+    empty.hidden = true;
+    const frag = document.createDocumentFragment();
+    list.forEach((b) => {
+      const row = document.createElement('tr');
+      const userCell = el('td');
+      userCell.append(el('span', 'cell-primary', b.user_name));
+
+      const hostCell = el('td');
+      const hostStack = el('div', 'cell-stack');
+      if (!b.upstream_host || b.upstream_host === '*') {
+        hostStack.append(el('span', 'badge badge-rose', '全部服务器 (*)'));
+      } else {
+        hostStack.append(el('span', 'cell-primary', b.emby_server_name || b.upstream_host));
+        if (b.emby_server_name && b.emby_server_name !== b.upstream_host) {
+          hostStack.append(el('span', 'cell-secondary mono', b.upstream_host));
+        }
+      }
+      hostCell.append(hostStack);
+
+      const reasonCell = el('td', 'cell-secondary', b.reason || '—');
+      const timeCell = el('td', 'num-col cell-secondary mono', relativeTime(b.updated_at || b.created_at));
+      timeCell.title = formatTime(b.updated_at || b.created_at);
+
+      const actCell = el('td', 'actions-col');
+      const actGroup = el('div', 'row-actions');
+      const unbanBtn = el('button', 'btn btn-secondary btn-sm', '解封');
+      unbanBtn.type = 'button';
+      unbanBtn.addEventListener('click', () => unbanPlaybackUser(b, unbanBtn));
+      actGroup.append(unbanBtn);
+      actCell.append(actGroup);
+
+      row.append(userCell, hostCell, reasonCell, timeCell, actCell);
+      frag.append(row);
+    });
+    body.replaceChildren(frag);
+  }
+
+  function syncBanScopeUI() {
+    const scope = document.querySelector('input[name="ban-scope"]:checked')?.value || 'server';
+    const hostField = document.getElementById('ban-host-field');
+    if (hostField) hostField.hidden = scope === 'global';
+  }
+
+  function openBanUserDialog(opts = {}) {
+    const dlg = document.getElementById('ban-user-dialog');
+    if (!dlg) return;
+    const nameInp = document.getElementById('ban-user-name');
+    const hostInp = document.getElementById('ban-upstream-host');
+    const reasonInp = document.getElementById('ban-reason');
+    const errEl = document.getElementById('ban-form-error');
+    const hintEl = document.getElementById('ban-server-hint');
+    if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+
+    const rawHost = String(opts.upstreamHost || '').trim();
+    const isGlobal = !rawHost || rawHost === '*';
+    state.banDraftServerName = String(opts.embyServerName || '').trim();
+    state.banDraftUpstreamHost = isGlobal ? '' : rawHost;
+
+    if (nameInp) nameInp.value = String(opts.userName || '').trim();
+    if (hostInp) hostInp.value = isGlobal ? '' : rawHost;
+    if (reasonInp) reasonInp.value = '';
+    const scopeRadio = document.querySelector(`input[name="ban-scope"][value="${isGlobal ? 'global' : 'server'}"]`);
+    if (scopeRadio) scopeRadio.checked = true;
+    if (hintEl) {
+      hintEl.textContent = state.banDraftServerName
+        ? `当前识别线路「${state.banDraftServerName}」，仅阻止该用户名访问此服务器。`
+        : '仅阻止该用户名访问此上游服务器，不影响其在其他服的播放。';
+    }
+    syncBanScopeUI();
+    dlg.showModal();
+    if (nameInp && !nameInp.value) nameInp.focus();
+  }
+
+  async function submitBanUser(ev) {
+    ev.preventDefault();
+    const dlg = document.getElementById('ban-user-dialog');
+    const btn = document.getElementById('ban-dialog-submit');
+    const errEl = document.getElementById('ban-form-error');
+    const userName = (document.getElementById('ban-user-name')?.value || '').trim();
+    const scope = document.querySelector('input[name="ban-scope"]:checked')?.value || 'server';
+    const upstreamHost = scope === 'global' ? '*' : (document.getElementById('ban-upstream-host')?.value || '').trim();
+    const reason = (document.getElementById('ban-reason')?.value || '').trim();
+
+    if (!userName) {
+      if (errEl) { errEl.textContent = '请填写 Emby 用户名'; errEl.hidden = false; }
+      return;
+    }
+    if (scope === 'server' && !upstreamHost) {
+      if (errEl) { errEl.textContent = '请填写要封禁的 Emby 服务器域名，或切换为「全部服务器 (*)」'; errEl.hidden = false; }
+      return;
+    }
+    if (errEl) errEl.hidden = true;
+    if (btn) btn.disabled = true;
+    try {
+      const matchesDraftHost = state.banDraftUpstreamHost && normalizeBanHostKey(upstreamHost) === normalizeBanHostKey(state.banDraftUpstreamHost);
+      const res = await api('/_admin/api/playbacks/bans', jsonOptions('POST', {
+        user_name: userName,
+        upstream_host: upstreamHost || '*',
+        emby_server_name: (scope === 'global' || !matchesDraftHost) ? '' : (state.banDraftServerName || ''),
+        reason
+      }));
+      if (dlg?.open) dlg.close();
+      const targetLabel = !upstreamHost || upstreamHost === '*' ? '全部服务器' : (res?.ban?.emby_server_name || upstreamHost);
+      toast(`已封禁「${userName}」（${targetLabel}），断开 ${res?.terminated || 0} 路在线流`);
+      await Promise.all([refreshWatching(), refreshConnections().catch(() => {})]);
+    } catch (failure) {
+      if (errEl) { errEl.textContent = failure.message || '添加封禁失败'; errEl.hidden = false; }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function unbanPlaybackUser(ban, button) {
+    const targetLabel = !ban.upstream_host || ban.upstream_host === '*'
+      ? '全部服务器'
+      : (ban.emby_server_name || ban.upstream_host);
+    const confirmed = await confirmAction({
+      title: '解除 Emby 用户封禁',
+      message: `解除「${ban.user_name}」在「${targetLabel}」上的封禁限制后，该用户可立即恢复访问与播放。`,
+      confirmLabel: '确认解封', icon: 'shield-check', danger: false
+    });
+    if (!confirmed) return;
+    if (button) button.disabled = true;
+    try {
+      await api(`/_admin/api/playbacks/bans/${encodeURIComponent(ban.id)}`, { method: 'DELETE' });
+      toast(`已解封「${ban.user_name}」`);
+      await refreshWatching();
+    } catch (failure) {
+      if (button) button.disabled = false;
+      toast(failure.message || '解封失败', 'error');
     }
   }
 
@@ -3754,15 +4131,29 @@
       if (n.upgrade_available) {
         statusTop.append(el('span', 'badge badge-amber', '可升级'));
       }
+      if (n.metrics?.http3_active) {
+        statusTop.append(el('span', 'h3-pill', 'H3'));
+      }
 
       let subText = n.agent_version ? `v${String(n.agent_version).replace(/^v/, '')}` : '—';
+      let subTip = techTip;
       if (n.status === 'pending') {
         subText = n.enroll_expires_at ? `未接入 · Token 截止 ${formatTime(n.enroll_expires_at)}` : '未接入';
       } else if (n.status === 'offline' && n.last_seen_at) {
         subText = `离线 · ${relativeTime(n.last_seen_at)}`;
+      } else if (n.metrics?.image_cache?.enabled) {
+        const ic = n.metrics.image_cache;
+        const tot = (ic.hits || 0) + (ic.misses || 0);
+        const rate = tot > 0 ? `${Math.round((ic.hits * 100) / tot)}%` : '0%';
+        subText += ` · 封面 ${formatNumber(ic.entries || 0)} 张 / 命中 ${rate}`;
+        const cacheTip = [
+          `省回源 ${formatBytes(ic.saved_bytes || 0)}`,
+          (ic.saved_outbound_bytes || 0) > 0 ? `304 省下行 ${formatBytes(ic.saved_outbound_bytes)}` : ''
+        ].filter(Boolean).join(' · ');
+        if (cacheTip) subTip = [techTip, cacheTip].filter(Boolean).join(' · ');
       }
       const subEl = el('span', 'cell-secondary mono node-status-sub', subText);
-      if (techTip) subEl.title = techTip;
+      if (subTip) subEl.title = subTip;
       statusStack.append(statusTop, subEl);
       statusCell.append(statusStack);
 
@@ -4257,6 +4648,63 @@
     return v.replace(/\.+$/, '');
   }
 
+  function getDomainProxyMode() {
+    return document.querySelector('input[name="domain-proxy-mode"]:checked')?.value === 'standard' ? 'standard' : 'universal';
+  }
+
+  function setDomainProxyMode(mode) {
+    const target = mode === 'standard' ? 'standard' : 'universal';
+    document.querySelectorAll('input[name="domain-proxy-mode"]').forEach((r) => { r.checked = r.value === target; });
+  }
+
+  function normalizeStandardUpstreamInput(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) {
+      return { ok: false, error: '普通反代模式必须填写后端 Emby 服务器地址' };
+    }
+    if (!/^https?:\/\//i.test(trimmed)) {
+      return { ok: false, error: '后端 Emby 地址必须以 http:// 或 https:// 开头' };
+    }
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return { ok: false, error: '后端 Emby 地址格式无效，例如：https://emby.example.com:443' };
+    }
+    if (!parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash || parsed.pathname.includes('..')) {
+      return { ok: false, error: '后端 Emby 地址不能包含账号密码、查询参数（?）、片段（#）或 ..' };
+    }
+    parsed.pathname = parsed.pathname.replace(/\/+$/, '') || '';
+    const canonical = parsed.pathname && parsed.pathname !== '/'
+      ? `${parsed.origin}${parsed.pathname}`
+      : parsed.origin;
+    return { ok: true, value: canonical, parsed };
+  }
+
+  function isStandardUpstreamSelfLoop(domainHost, parsedURL) {
+    if (!domainHost || domainHost.startsWith('*.') || !parsedURL) return false;
+    const port = parsedURL.port || (parsedURL.protocol === 'https:' ? '443' : '80');
+    return parsedURL.hostname.toLowerCase() === domainHost.toLowerCase() &&
+      parsedURL.protocol === 'https:' &&
+      port === '443';
+  }
+
+  function syncDomainProxyModeUI({ autoAdjustPublicVisible = false } = {}) {
+    const mode = getDomainProxyMode();
+    const isStandard = mode === 'standard';
+    const stdBox = document.getElementById('domain-standard-box');
+    if (stdBox) stdBox.hidden = !isStandard;
+    const defUpField = document.getElementById('domain-ov-default-upstream-field');
+    if (defUpField) defUpField.hidden = isStandard;
+    const unsignedField = document.getElementById('domain-ov-unsigned-field');
+    if (unsignedField) unsignedField.hidden = isStandard;
+    if (autoAdjustPublicVisible && !state.domainEditingID && !state.domainPublicVisibleTouched) {
+      const pubCheck = document.getElementById('domain-public-visible');
+      if (pubCheck) pubCheck.checked = !isStandard;
+    }
+    updateDomainHostPreview();
+  }
+
   function getDomainTLSMode() {
     return document.querySelector('input[name="domain-tls-mode"]:checked')?.value || 'auto';
   }
@@ -4306,12 +4754,13 @@
 
     step3.classList.toggle('is-ready', state.domainsCFEnabled || state.domainsAxisNowEnabled || certsReady > 0);
     if (tlsHint) {
+      const cfSummary = formatCFZonesSummary();
       if (state.domainsAxisNowEnabled && state.domainsCFEnabled) {
-        tlsHint.textContent = `AxisNow 智能 DNS + Cloudflare (${state.domainsCFRoot || 'Zone'}) 已就绪：按线路智能分流并自动签发证书`;
+        tlsHint.textContent = `AxisNow 智能 DNS + Cloudflare (${cfSummary}) 已就绪：按线路智能分流并自动签发证书`;
       } else if (state.domainsAxisNowEnabled) {
         tlsHint.textContent = 'AxisNow 智能 DNS 已就绪：支持按地区/运营商分流并自动开启 HTTPS';
       } else if (state.domainsCFEnabled) {
-        tlsHint.textContent = `Cloudflare (${state.domainsCFRoot || 'Zone'}) 已就绪：自动维护解析并由主控统一签发证书`;
+        tlsHint.textContent = `Cloudflare (${cfSummary}) 已就绪：自动维护解析并由主控统一签发证书`;
       } else {
         tlsHint.textContent = '未配 Cloudflare 时也可直接手动填 A 记录指向选中机器，自动开启 HTTPS';
       }
@@ -4325,11 +4774,13 @@
     state.domainsSummary = summary;
     state.domainsCFEnabled = Boolean(payload?.cf_enabled);
     state.domainsCFRoot = payload?.cf_root_domain || '';
+    if (Array.isArray(payload?.cf_zones)) state.domainsCFZones = payload.cf_zones;
     if (payload && 'axisnow_enabled' in payload) {
       state.domainsAxisNowEnabled = Boolean(payload.axisnow_enabled);
       state.domainsAxisNowProviderType = payload.axisnow_provider_type || '';
       state.domainsAxisNowDefaultZone = payload.axisnow_default_zone || '';
       if (Array.isArray(payload.axisnow_providers)) state.domainsAxisNowProviders = payload.axisnow_providers;
+      if (Array.isArray(payload.axisnow_accounts)) state.domainsAxisNowAccounts = payload.axisnow_accounts;
     }
 
     const navBadge = document.getElementById('nav-domains-badge');
@@ -4343,8 +4794,12 @@
     document.getElementById('domains-kpi-certs').textContent = formatNumber(summary.certs_ready);
     document.getElementById('domains-kpi-dns').textContent = formatNumber(summary.dns_managed);
     const dnsStatusParts = [];
-    if (state.domainsAxisNowEnabled) dnsStatusParts.push('AxisNow 智能 DNS');
-    if (state.domainsCFEnabled) dnsStatusParts.push(`CF (${state.domainsCFRoot || 'Zone'})`);
+    const cfSummary = formatCFZonesSummary();
+    if (state.domainsAxisNowEnabled) {
+      const enabledAccs = (state.domainsAxisNowAccounts || []).filter((a) => a.enabled && a.token_set);
+      dnsStatusParts.push(enabledAccs.length > 1 ? `AxisNow (${enabledAccs.length} 账户)` : 'AxisNow 智能 DNS');
+    }
+    if (state.domainsCFEnabled) dnsStatusParts.push(`CF (${cfSummary})`);
     document.getElementById('domains-kpi-cf-status').textContent = dnsStatusParts.length
       ? `${dnsStatusParts.join(' + ')} 已就绪`
       : '尚未配置自动/智能 DNS';
@@ -4352,14 +4807,15 @@
 
     const anBadge = document.getElementById('domains-axisnow-badge');
     if (anBadge) {
+      const enabledAccs = (state.domainsAxisNowAccounts || []).filter((a) => a.enabled && a.token_set);
       anBadge.hidden = !state.domainsAxisNowEnabled;
-      anBadge.textContent = `智能 DNS 已就绪${state.domainsAxisNowDefaultZone ? ` (${state.domainsAxisNowDefaultZone})` : ''}`;
+      anBadge.textContent = `智能 DNS 已就绪${enabledAccs.length > 1 ? ` (${enabledAccs.length} 账户)` : (state.domainsAxisNowDefaultZone ? ` (${state.domainsAxisNowDefaultZone})` : '')}`;
       anBadge.className = 'badge badge-emerald';
     }
     const cfBadge = document.getElementById('domains-cf-badge');
     if (cfBadge) {
       cfBadge.textContent = state.domainsCFEnabled
-        ? `Cloudflare 已连接 (${state.domainsCFRoot || 'Zone'})`
+        ? `Cloudflare 已连接 (${cfSummary})`
         : 'Cloudflare 未配置（支持手动解析 + 自动 HTTPS）';
       cfBadge.className = `badge ${state.domainsCFEnabled ? 'badge-emerald' : ''}`;
     }
@@ -4368,12 +4824,16 @@
 
     const q = state.domainsQuery.trim().toLowerCase();
     const filtered = domains.filter((d) => {
+      const isStandard = d.overrides?.proxy_mode === 'standard';
+      if (state.domainsFilter === 'universal' && isStandard) return false;
+      if (state.domainsFilter === 'standard' && !isStandard) return false;
       if (state.domainsFilter === 'enabled' && !d.enabled) return false;
       if (state.domainsFilter === 'disabled' && d.enabled) return false;
       if (state.domainsFilter === 'cf' && d.dns_mode === 'manual') return false;
       if (!q) return true;
       const nodeNames = (d.bound_nodes || []).map((n) => n.name).join(' ');
-      return `${d.domain} ${d.name} ${d.note} ${nodeNames}`.toLowerCase().includes(q);
+      const upstream = d.overrides?.default_upstream || '';
+      return `${d.domain} ${d.name} ${d.note} ${upstream} ${nodeNames}`.toLowerCase().includes(q);
     });
 
     const body = document.getElementById('domains-table');
@@ -4393,16 +4853,19 @@
       const domCell = el('td');
       const domStack = el('div', 'cell-stack');
       const domHead = el('div', 'cell-meta-row');
+      const isStandard = d.overrides?.proxy_mode === 'standard';
+      const upstreamRaw = String(d.overrides?.default_upstream || '').trim();
       if (d.domain.startsWith('*.')) {
         domHead.append(el('span', 'cell-primary mono', d.domain));
       } else {
         const copyBtn = el('button', 'node-url-copy');
         copyBtn.type = 'button';
-        copyBtn.title = '点击复制 HTTPS 入口地址';
+        copyBtn.title = isStandard ? '点击复制 Emby 连接地址' : '点击复制 HTTPS 入口地址';
         copyBtn.innerHTML = `<i data-lucide="copy"></i><strong class="cell-primary mono">${escapeHTML(d.domain)}</strong>`;
         copyBtn.addEventListener('click', () => copyPlainText(`https://${d.domain}`, `已复制 https://${d.domain}`));
         domHead.append(copyBtn);
       }
+      domHead.append(el('span', `meta-tag ${isStandard ? 'emerald' : ''}`, isStandard ? '普通反代' : '通用反代'));
       if (d.public_visible && !d.domain.startsWith('*.')) {
         domHead.append(el('span', 'meta-tag accent', '公开门户'));
       }
@@ -4420,6 +4883,14 @@
       }
       const subParts = [d.name !== d.domain ? d.name : '', d.note].filter(Boolean);
       domStack.append(domHead);
+      if (isStandard && upstreamRaw) {
+        const upLine = el('div', 'domain-upstream-line');
+        upLine.append(el('span', '', '→'), el('span', 'mono', upstreamRaw));
+        if (d.overrides?.upstream_insecure_tls === true) {
+          upLine.append(el('span', 'meta-tag amber', '自签证书'));
+        }
+        domStack.append(upLine);
+      }
       if (subParts.length) {
         domStack.append(el('span', 'cell-secondary', subParts.join(' · ')));
       }
@@ -4433,7 +4904,13 @@
         });
         domStack.append(wafRow);
       }
-      const ovCount = countNodeOverrides(d.overrides);
+      const ovKeys = Object.keys(d.overrides || {}).filter((k) => {
+        const v = d.overrides[k];
+        if (v === null || v === undefined || v === '') return false;
+        if (isStandard && (k === 'proxy_mode' || k === 'default_upstream' || k === 'upstream_insecure_tls')) return false;
+        return true;
+      });
+      const ovCount = ovKeys.length;
       const nodeLimCount = d.node_limits ? Object.keys(d.node_limits).length : 0;
       if (ovCount > 0 || nodeLimCount > 0) {
         const metaParts = [];
@@ -4518,6 +4995,7 @@
         }
 
         if (smart.routing_domain_host) dnsTips.push(`CNAME：${smart.routing_domain_host}`);
+        if (smart.account_name) dnsTips.push(`AxisNow 账户：${smart.account_name}`);
         if (lines.length) {
           const nodeNameMap = new Map(boundNodes.map((bn) => [bn.id, bn.name]));
           const lineSummaries = lines.map((ln) => {
@@ -4638,26 +5116,33 @@
   function updateDomainHostPreview() {
     const raw = document.getElementById('domain-host')?.value || '';
     const host = normalizeDomainHostInput(raw);
+    const mode = getDomainProxyMode();
+    const upstreamRaw = (document.getElementById('domain-standard-upstream')?.value || '').trim();
     const previewEl = document.getElementById('domain-preview-text');
     const tagEl = document.getElementById('domain-preview-tag');
     if (previewEl) {
-      if (!host) {
-        previewEl.textContent = 'https://your-domain.example.com';
-      } else if (host.startsWith('*.')) {
-        previewEl.textContent = `https://任意子域名.${host.slice(2)}`;
-      } else {
-        previewEl.textContent = `https://${host}`;
+      let baseText = 'https://your-domain.example.com';
+      if (host && host.startsWith('*.')) {
+        baseText = `https://任意子域名.${host.slice(2)}`;
+      } else if (host) {
+        baseText = `https://${host}`;
       }
+      previewEl.textContent = mode === 'standard'
+        ? `${baseText} → ${upstreamRaw || '待填后端 Emby 地址'}`
+        : baseText;
     }
     if (tagEl) {
-      if (host.startsWith('*.')) {
+      if (mode === 'standard') {
+        tagEl.textContent = '普通反代';
+        tagEl.className = 'badge badge-emerald';
+      } else if (host.startsWith('*.')) {
         tagEl.textContent = '泛域名入口';
         tagEl.className = 'badge badge-sky';
       } else if (host) {
-        tagEl.textContent = '单域名入口';
+        tagEl.textContent = '通用反代';
         tagEl.className = 'badge badge-accent';
       } else {
-        tagEl.textContent = '单域名 / 泛域名';
+        tagEl.textContent = '通用反代';
         tagEl.className = 'badge';
       }
     }
@@ -4859,13 +5344,11 @@
         tlsSummaryLabel = '前置反代 HTTPS';
         hint.textContent = '适合节点前面已经套了 Caddy / Nginx 终止 HTTPS 的场景，Agent 直接按域名匹配流量。';
       } else {
-        const root = state.domainsCFRoot.toLowerCase();
-        const base = hostVal.replace(/^\*\./, '');
-        const cfMatch = state.domainsCFEnabled && root && (base === root || base.endsWith(`.${root}`));
-        if (cfMatch) {
+        const matchedZone = state.domainsCFEnabled ? matchCFZoneForHost(hostVal) : '';
+        if (matchedZone) {
           tlsSummaryLabel = '主控自动签发 HTTPS';
           tlsCallout.classList.add('is-emerald');
-          hint.textContent = `已匹配 Cloudflare 根域名（${root}）：主控将自动申请证书并统一加密推送给全部选中机器（支持泛域名与多机共享）。`;
+          hint.textContent = `已自动匹配 Cloudflare 区域（${matchedZone}）：主控将自动申请证书并统一加密推送给全部选中机器（支持泛域名与多机共享）。`;
         } else if (hostVal.startsWith('*.')) {
           tlsSummaryLabel = '泛域名需 CF 或上传证书';
           tlsCallout.classList.add('is-amber');
@@ -4955,9 +5438,26 @@
         speedLabel = `${nodeOverrideCnt} 台单机限速`;
       }
       const wafCount = (state.domainBoundWAFIDs || []).length;
-      const summaryChildren = [
-        el('span', 'badge badge-accent', hostVal || '未填域名'),
-        el('span', 'domain-summary-sep', '→'),
+      const proxyMode = getDomainProxyMode();
+      const summaryChildren = [];
+      if (proxyMode === 'standard') {
+        const upNorm = normalizeStandardUpstreamInput(document.getElementById('domain-standard-upstream')?.value || '');
+        const upLabel = upNorm.ok ? upNorm.parsed.host : '待填后端 Emby';
+        summaryChildren.push(
+          el('span', 'badge badge-emerald', '普通反代'),
+          el('span', 'badge badge-accent', hostVal || '未填域名'),
+          el('span', 'domain-summary-sep', '→'),
+          el('span', 'badge', upLabel),
+          el('span', 'domain-summary-sep', '→')
+        );
+      } else {
+        summaryChildren.push(
+          el('span', 'badge', '通用反代'),
+          el('span', 'badge badge-accent', hostVal || '未填域名'),
+          el('span', 'domain-summary-sep', '→')
+        );
+      }
+      summaryChildren.push(
         el('span', `badge ${selectedNodes.length ? 'badge-emerald' : 'badge-amber'}`, nodesLabel),
         el('span', 'domain-summary-sep', '→'),
         el('span', 'badge', speedLabel),
@@ -4965,7 +5465,7 @@
         el('span', 'badge badge-sky', dnsLabel),
         el('span', 'domain-summary-sep', '→'),
         el('span', 'badge', tlsSummaryLabel)
-      ];
+      );
       if (wafCount > 0) {
         summaryChildren.push(
           el('span', 'domain-summary-sep', '→'),
@@ -5509,8 +6009,10 @@
       state.domainsAxisNowProviderType = payload?.axisnow_provider_type || '';
       state.domainsAxisNowDefaultZone = payload?.axisnow_default_zone || '';
       if (Array.isArray(payload?.axisnow_providers)) state.domainsAxisNowProviders = payload.axisnow_providers;
+      if (Array.isArray(payload?.axisnow_accounts)) state.domainsAxisNowAccounts = payload.axisnow_accounts;
       state.domainsCFEnabled = Boolean(payload?.cf_enabled);
       state.domainsCFRoot = payload?.cf_root_domain || '';
+      if (Array.isArray(payload?.cf_zones)) state.domainsCFZones = payload.cf_zones;
       const navBadge = document.getElementById('nav-dns-badge');
       if (navBadge) {
         navBadge.textContent = String(state.smartDNSProfiles.length);
@@ -5546,9 +6048,16 @@
     if (kAn) kAn.textContent = state.domainsAxisNowEnabled ? '已连接' : '未启用';
     const kAnSub = document.getElementById('dns-kpi-axisnow-sub');
     if (kAnSub) {
-      kAnSub.textContent = state.domainsAxisNowEnabled
-        ? `${formatAxisNowProviderType(state.domainsAxisNowProviderType)}${state.domainsAxisNowDefaultZone ? ` · ${state.domainsAxisNowDefaultZone}` : ''}`
-        : '前往「服务商接入」填 Token';
+      const enabledAccs = (state.domainsAxisNowAccounts || []).filter((a) => a.enabled && a.token_set);
+      if (state.domainsAxisNowEnabled && enabledAccs.length) {
+        const totalCap = enabledAccs.reduce((acc, a) => acc + Math.max(1, Number(a.max_routing_domains) || 5), 0);
+        const totalUsed = enabledAccs.reduce((acc, a) => acc + Math.max(Number(a.local_routing_count) || 0, Number(a.remote_routing_count) || 0), 0);
+        kAnSub.textContent = `${enabledAccs.length} 个账户 · 已用 ${totalUsed}/${totalCap}`;
+      } else {
+        kAnSub.textContent = state.domainsAxisNowEnabled
+          ? `${formatAxisNowProviderType(state.domainsAxisNowProviderType)}${state.domainsAxisNowDefaultZone ? ` · ${state.domainsAxisNowDefaultZone}` : ''}`
+          : '前往「服务商接入」添加账户 Key';
+      }
     }
 
     const kCF = document.getElementById('dns-kpi-cf');
@@ -5556,8 +6065,8 @@
     const kCFSub = document.getElementById('dns-kpi-cf-sub');
     if (kCFSub) {
       kCFSub.textContent = state.domainsCFEnabled
-        ? `根域：${state.domainsCFRoot || 'Zone 已就绪'}`
-        : '配置后支持自动灰云 CNAME 与证书';
+        ? formatCFZonesSummary()
+        : '配置 Token 后自动识别全部区域并签发证书';
     }
 
     const grid = document.getElementById('dns-profiles-grid');
@@ -5580,6 +6089,9 @@
             el('strong', '', p.name),
             el('span', 'badge badge-accent', `${(p.lines || []).length} 条线路`)
           );
+          if (p.account_name || p.account_id) {
+            titleRow.append(el('span', 'meta-tag emerald', `账户 · ${p.account_name || p.account_id}`));
+          }
           if (p.zone_name) {
             titleRow.append(el('span', 'meta-tag sky', `${formatAxisNowProviderType(p.provider_type)} · ${p.zone_name}`));
           } else {
@@ -5723,7 +6235,7 @@
       if (d.dns_mode === 'axisnow_smart') {
         const smart = d.smart_dns || {};
         if (smart.routing_domain_host) {
-          dStack.append(el('span', 'cell-secondary mono', `CNAME → ${smart.routing_domain_host}`));
+          dStack.append(el('span', 'cell-secondary mono', smart.account_name ? `CNAME → ${smart.routing_domain_host} (${smart.account_name})` : `CNAME → ${smart.routing_domain_host}`));
         }
         if (smart.auto_cf_cname && !smart.cf_cname_synced && (smart.cf_cname_status === 'pending' || smart.cf_cname_status === 'error')) {
           const defaultNote = smart.cf_cname_status === 'error'
@@ -5797,6 +6309,16 @@
     refreshIcons();
   }
 
+  function getAxisNowProvidersForAccountID(accountID) {
+    if (accountID) {
+      const hit = (state.domainsAxisNowAccounts || []).find((a) => a.id === accountID);
+      if (hit && Array.isArray(hit.cached_providers) && hit.cached_providers.length) {
+        return hit.cached_providers;
+      }
+    }
+    return state.domainsAxisNowProviders || [];
+  }
+
   /* ---- Wide Smart DNS Profile Editor Drawer ---- */
   async function openDNSProfileDrawer({ profile = null, preset = '' } = {}) {
     await Promise.all([
@@ -5832,6 +6354,7 @@
     state.dnsProfileDraft = {
       name: profile ? profile.name : (preset === 'cn3' ? '中国三网优化' : preset === 'geo' ? '海内外就近分流' : ''),
       description: profile ? (profile.description || '') : (preset === 'cn3' ? '按电信 / 联通 / 移动分别解析最优节点，故障自动切线' : ''),
+      account_id: profile?.account_id || '',
       provider_uuid: profile?.provider_uuid || '',
       provider_source: profile?.provider_source || 'platform',
       provider_type: pType,
@@ -5858,11 +6381,38 @@
 
   function renderDNSProfileEditor() {
     const listEl = document.getElementById('dns-prof-lines-list');
+    const accSel = document.getElementById('dns-prof-account');
     const provSel = document.getElementById('dns-prof-provider');
     const draft = state.dnsProfileDraft;
     if (!listEl || !draft) return;
 
-    const choices = buildAxisNowProviderChoices(state.domainsAxisNowProviders);
+    const accounts = Array.isArray(state.domainsAxisNowAccounts) ? state.domainsAxisNowAccounts : [];
+    if (accSel) {
+      const aFrag = document.createDocumentFragment();
+      const autoOpt = document.createElement('option');
+      autoOpt.value = '';
+      autoOpt.textContent = accounts.length > 1
+        ? `自动分配（${accounts.filter((a) => a.enabled && a.token_set).length} 个可用账户按余量分配，推荐）`
+        : '自动分配（优先有余量的账户，推荐）';
+      aFrag.append(autoOpt);
+      accounts.forEach((acc) => {
+        const opt = document.createElement('option');
+        opt.value = acc.id;
+        const used = Math.max(Number(acc.local_routing_count) || 0, Number(acc.remote_routing_count) || 0);
+        const max = Math.max(1, Number(acc.max_routing_domains) || 5);
+        opt.textContent = `${acc.name}（已用 ${used}/${max}${acc.enabled ? '' : ' · 已停用'}）`;
+        aFrag.append(opt);
+      });
+      accSel.replaceChildren(aFrag);
+      if (accounts.some((a) => a.id === draft.account_id)) {
+        accSel.value = draft.account_id;
+      } else {
+        accSel.value = '';
+        draft.account_id = '';
+      }
+    }
+
+    const choices = buildAxisNowProviderChoices(getAxisNowProvidersForAccountID(draft.account_id));
     if (provSel) {
       const curKey = draft.provider_uuid ? `${draft.provider_uuid}|${draft.zone_uuid || ''}` : '';
       const pFrag = document.createDocumentFragment();
@@ -5879,8 +6429,20 @@
         pFrag.append(opt);
       });
       provSel.replaceChildren(pFrag);
-      provSel.value = choices.some((c) => c.key === curKey) ? curKey : '';
+      if (choices.some((c) => c.key === curKey)) {
+        provSel.value = curKey;
+      } else {
+        provSel.value = '';
+        if (curKey) {
+          draft.provider_uuid = '';
+          draft.zone_uuid = '';
+          draft.zone_name = '';
+          draft.zone_plan = '';
+        }
+      }
     }
+    const drawerForm = document.getElementById('dns-profile-form');
+    if (drawerForm) enhanceAllCustomSelects(drawerForm);
 
     const effectiveProviderType = draft.provider_type || state.domainsAxisNowProviderType || 'alibaba-cloud';
     const geoCatalog = getGeoISPOptionsForProvider(effectiveProviderType, draft.zone_plan);
@@ -6083,6 +6645,7 @@
     const payload = {
       name,
       description: (document.getElementById('dns-prof-desc')?.value || '').trim(),
+      account_id: draft.account_id || '',
       provider_uuid: draft.provider_uuid || '',
       provider_source: draft.provider_source || 'platform',
       provider_type: draft.provider_type || '',
@@ -6250,6 +6813,25 @@
         document.getElementById('domain-host')?.focus();
         return false;
       }
+      if (getDomainProxyMode() === 'standard') {
+        const upRes = normalizeStandardUpstreamInput(document.getElementById('domain-standard-upstream')?.value || '');
+        if (!upRes.ok) {
+          if (errEl) {
+            errEl.textContent = upRes.error;
+            errEl.hidden = false;
+          }
+          document.getElementById('domain-standard-upstream')?.focus();
+          return false;
+        }
+        if (isStandardUpstreamSelfLoop(host, upRes.parsed)) {
+          if (errEl) {
+            errEl.textContent = '后端 Emby 地址不能指向当前反代域名自身（会导致循环转发）';
+            errEl.hidden = false;
+          }
+          document.getElementById('domain-standard-upstream')?.focus();
+          return false;
+        }
+      }
     }
 
     state.domainWizardStep = target;
@@ -6299,14 +6881,20 @@
     preloads.push(refreshSmartDNSProfiles().catch(() => {}));
     if (preloads.length) await Promise.all(preloads);
     state.domainEditingID = null;
+    state.domainPublicVisibleTouched = false;
     state.domainBoundNodeIDs = [];
     state.domainBoundWAFIDs = [];
     state.domainNodeSpeeds = {};
     state.domainSmartDNSDraft = ensureSmartDNSDraft(null, []);
     document.getElementById('domain-drawer-title').textContent = '添加反代域名';
-    document.getElementById('domain-drawer-subtitle').textContent = '三步完成：填写域名 → 勾选部署机器与限速 → 自动开启 HTTPS 与解析';
+    document.getElementById('domain-drawer-subtitle').textContent = '三步完成：选择模式填域名 → 勾选部署机器与限速 → 自动开启 HTTPS 与解析';
     document.getElementById('domain-form-submit').innerHTML = '<i data-lucide="zap"></i><span>创建并下发到选中机器</span>';
+    setDomainProxyMode('universal');
     document.getElementById('domain-host').value = '';
+    const stdUpEl = document.getElementById('domain-standard-upstream');
+    if (stdUpEl) stdUpEl.value = '';
+    const insecureEl = document.getElementById('domain-ov-insecure-tls');
+    if (insecureEl) insecureEl.checked = false;
     document.getElementById('domain-name').value = '';
     document.getElementById('domain-note').value = '';
     document.getElementById('domain-enabled').checked = true;
@@ -6326,6 +6914,10 @@
     document.getElementById('domain-ov-speed').value = '';
     document.getElementById('domain-ov-ip-conc').value = '';
     document.getElementById('domain-ov-global-conc').value = '';
+    const rModeEl = document.getElementById('domain-ov-redirect-mode');
+    if (rModeEl) rModeEl.value = '';
+    const rRulesEl = document.getElementById('domain-ov-redirect-rules');
+    if (rRulesEl) rRulesEl.value = '';
     const cdnModeEl = document.getElementById('domain-cdn-mode');
     if (cdnModeEl) cdnModeEl.value = 'inherit';
     const cdnCidrsEl = document.getElementById('domain-ov-trusted-cidrs');
@@ -6336,7 +6928,7 @@
     if (fold) fold.open = false;
     document.getElementById('domain-form-error').hidden = true;
     renderDomainNodePicker();
-    updateDomainHostPreview();
+    syncDomainProxyModeUI();
     setDomainWizardStep(1, { skipValidate: true });
     openDrawer('domain-drawer');
     document.getElementById('domain-host')?.focus({ preventScroll: true });
@@ -6361,10 +6953,17 @@
       });
     }
     const ov = dom.overrides || {};
+    const proxyMode = ov.proxy_mode === 'standard' ? 'standard' : 'universal';
+    state.domainPublicVisibleTouched = true;
     document.getElementById('domain-drawer-title').textContent = `配置域名 · ${dom.domain}`;
     document.getElementById('domain-drawer-subtitle').textContent = '点击顶部标签可直接跳转修改，保存后瞬间热同步至选中机器';
     document.getElementById('domain-form-submit').innerHTML = '<i data-lucide="zap"></i><span>保存并热同步</span>';
+    setDomainProxyMode(proxyMode);
     document.getElementById('domain-host').value = dom.domain || '';
+    const stdUpEl = document.getElementById('domain-standard-upstream');
+    if (stdUpEl) stdUpEl.value = ov.default_upstream || '';
+    const insecureEl = document.getElementById('domain-ov-insecure-tls');
+    if (insecureEl) insecureEl.checked = Boolean(ov.upstream_insecure_tls);
     document.getElementById('domain-name').value = dom.name || '';
     document.getElementById('domain-note').value = dom.note || '';
     document.getElementById('domain-enabled').checked = dom.enabled !== false;
@@ -6378,7 +6977,7 @@
     document.getElementById('domain-cert-existing-hint').textContent = dom.has_certificate
       ? `当前已保存有效证书（${dom.cert_issuer || '已加密'}），留空则保持现有证书不变`
       : '请粘贴完整 PEM 证书链与私钥';
-    document.getElementById('domain-ov-default-upstream').value = ov.default_upstream || '';
+    document.getElementById('domain-ov-default-upstream').value = proxyMode === 'universal' ? (ov.default_upstream || '') : '';
     document.getElementById('domain-ov-unsigned').value = triStateValue(ov.allow_unsigned_targets);
     document.getElementById('domain-ov-passip').value = triStateValue(ov.pass_client_ip);
     document.getElementById('domain-ov-nocache').value = triStateValue(ov.disable_cache);
@@ -6386,6 +6985,10 @@
     document.getElementById('domain-ov-speed').value = ov.max_download_mbps_per_ip !== undefined && ov.max_download_mbps_per_ip !== null ? String(ov.max_download_mbps_per_ip) : '';
     document.getElementById('domain-ov-ip-conc').value = ov.max_concurrent_per_ip !== undefined && ov.max_concurrent_per_ip !== null ? String(ov.max_concurrent_per_ip) : '';
     document.getElementById('domain-ov-global-conc').value = ov.max_concurrent_requests !== undefined && ov.max_concurrent_requests !== null ? String(ov.max_concurrent_requests) : '';
+    const rModeEl = document.getElementById('domain-ov-redirect-mode');
+    if (rModeEl) rModeEl.value = ov.redirect_mode || '';
+    const rRulesEl = document.getElementById('domain-ov-redirect-rules');
+    if (rRulesEl) rRulesEl.value = ov.redirect_rules || '';
     const cdnModeEl = document.getElementById('domain-cdn-mode');
     const cdnCidrsEl = document.getElementById('domain-ov-trusted-cidrs');
     const cdnHdrEl = document.getElementById('domain-ov-real-ip-header');
@@ -6415,16 +7018,17 @@
     }
     syncDomainCDNUI();
     const hasStep3Advanced = Boolean(
-      ov.default_upstream || ov.upstream_ip_mode || ov.max_concurrent_requests !== undefined ||
-      ov.allow_unsigned_targets !== undefined || ov.pass_client_ip !== undefined || ov.disable_cache !== undefined ||
-      dom.enabled === false || dom.public_visible === false
+      (proxyMode === 'universal' && (ov.default_upstream || ov.allow_unsigned_targets !== undefined)) ||
+      ov.upstream_ip_mode || ov.max_concurrent_requests !== undefined ||
+      ov.pass_client_ip !== undefined || ov.disable_cache !== undefined ||
+      dom.enabled === false || (proxyMode === 'universal' && dom.public_visible === false)
     );
     const fold = document.getElementById('domain-override-fold');
-    if (fold) fold.open = hasStep3Advanced;
+    if (fold) fold.open = Boolean(hasStep3Advanced || ov.redirect_mode || ov.redirect_rules);
     document.getElementById('domain-form-error').hidden = true;
     renderDomainNodePicker();
-    updateDomainHostPreview();
-    setDomainWizardStep(2, { skipValidate: true });
+    syncDomainProxyModeUI();
+    setDomainWizardStep(proxyMode === 'standard' ? 1 : 2, { skipValidate: true });
     openDrawer('domain-drawer');
   }
 
@@ -6451,22 +7055,48 @@
     if (hostInput) hostInput.value = cleanHost;
 
     const overrides = {};
-    const unsigned = parseTriState(document.getElementById('domain-ov-unsigned').value);
+    const proxyMode = getDomainProxyMode();
+    if (proxyMode === 'standard') {
+      const upRes = normalizeStandardUpstreamInput(document.getElementById('domain-standard-upstream')?.value || '');
+      if (!upRes.ok) {
+        setDomainWizardStep(1, { skipValidate: true });
+        showFormError(errEl, upRes.error);
+        document.getElementById('domain-standard-upstream')?.focus();
+        return;
+      }
+      if (isStandardUpstreamSelfLoop(cleanHost, upRes.parsed)) {
+        setDomainWizardStep(1, { skipValidate: true });
+        showFormError(errEl, '后端 Emby 地址不能指向当前反代域名自身（会导致循环转发）');
+        document.getElementById('domain-standard-upstream')?.focus();
+        return;
+      }
+      overrides.proxy_mode = 'standard';
+      overrides.default_upstream = upRes.value;
+      if (document.getElementById('domain-ov-insecure-tls')?.checked) {
+        overrides.upstream_insecure_tls = true;
+      }
+    } else {
+      const unsigned = parseTriState(document.getElementById('domain-ov-unsigned').value);
+      if (unsigned !== undefined) overrides.allow_unsigned_targets = unsigned;
+      const defaultUp = document.getElementById('domain-ov-default-upstream').value.trim();
+      if (defaultUp !== '') overrides.default_upstream = defaultUp;
+    }
     const passIP = parseTriState(document.getElementById('domain-ov-passip').value);
     const noCache = parseTriState(document.getElementById('domain-ov-nocache').value);
-    if (unsigned !== undefined) overrides.allow_unsigned_targets = unsigned;
     if (passIP !== undefined) overrides.pass_client_ip = passIP;
     if (noCache !== undefined) overrides.disable_cache = noCache;
     const ipMode = document.getElementById('domain-ov-ip-mode').value.trim();
-    const defaultUp = document.getElementById('domain-ov-default-upstream').value.trim();
     const speedRaw = document.getElementById('domain-ov-speed').value.trim();
     const ipConcRaw = document.getElementById('domain-ov-ip-conc').value.trim();
     const globalConcRaw = document.getElementById('domain-ov-global-conc').value.trim();
     if (ipMode !== '') overrides.upstream_ip_mode = ipMode;
-    if (defaultUp !== '') overrides.default_upstream = defaultUp;
     if (speedRaw !== '') overrides.max_download_mbps_per_ip = Number(speedRaw);
     if (ipConcRaw !== '') overrides.max_concurrent_per_ip = Number(ipConcRaw);
     if (globalConcRaw !== '') overrides.max_concurrent_requests = Number(globalConcRaw);
+    const rModeVal = (document.getElementById('domain-ov-redirect-mode')?.value || '').trim();
+    const rRulesVal = (document.getElementById('domain-ov-redirect-rules')?.value || '').trim();
+    if (rModeVal !== '') overrides.redirect_mode = rModeVal;
+    if (rRulesVal !== '') overrides.redirect_rules = rRulesVal;
 
     const cdnMode = document.getElementById('domain-cdn-mode')?.value || 'inherit';
     const cdnCidrsRaw = (document.getElementById('domain-ov-trusted-cidrs')?.value || '').trim();
@@ -8052,9 +8682,18 @@
           return list.slice(0, 2).join(', ') + (list.length > 2 ? ` (+${list.length - 2})` : '');
         }
         case 'geo_match': {
-          const list = Array.isArray(c.countries) ? c.countries.filter(Boolean) : [];
-          if (!list.length) return c.match_unknown_geo ? '仅匹配未知地区' : '未选择国家/地区';
-          return list.slice(0, 6).join(', ') + (list.length > 6 ? ` (+${list.length - 6})` : '');
+          const countries = Array.isArray(c.countries) ? c.countries.filter(Boolean) : [];
+          const provinces = Array.isArray(c.provinces) ? c.provinces.filter(Boolean) : [];
+          const parts = [];
+          if (provinces.length) {
+            parts.push(`中国(${provinces.slice(0, 3).join(',')}${provinces.length > 3 ? '…' : ''})`);
+          }
+          const others = provinces.length ? countries.filter((code) => code !== 'CN') : countries;
+          if (others.length) {
+            parts.push(others.slice(0, 5).join(', ') + (others.length > 5 ? ` (+${others.length - 5})` : ''));
+          }
+          if (!parts.length) return c.match_unknown_geo ? '仅匹配未知地区' : '未选择国家/地区';
+          return parts.join(' + ');
         }
         case 'path_match': {
           const list = Array.isArray(c.patterns) ? c.patterns.filter(Boolean) : [];
@@ -8115,7 +8754,7 @@
           const c = node.config || {};
           if (node.type === 'host_match' && !(c.hosts || []).filter(Boolean).length) return { ok: false, message: `节点「${node.label}」请至少填写 1 个目标域名` };
           if (node.type === 'ip_match' && !(c.ips || []).filter(Boolean).length) return { ok: false, message: `节点「${node.label}」请至少填写 1 条 IP/CIDR` };
-          if (node.type === 'geo_match' && !(c.countries || []).filter(Boolean).length && !c.match_unknown_geo) return { ok: false, message: `节点「${node.label}」请至少选择 1 个国家/地区` };
+          if (node.type === 'geo_match' && !(c.countries || []).filter(Boolean).length && !(c.provinces || []).filter(Boolean).length && !c.match_unknown_geo) return { ok: false, message: `节点「${node.label}」请至少选择 1 个国家/地区或中国省份` };
           if (node.type === 'path_match' && !(c.patterns || []).filter(Boolean).length) return { ok: false, message: `节点「${node.label}」请至少填写 1 条路径特征` };
           if (node.type === 'player_match' && !(c.patterns || []).filter(Boolean).length) return { ok: false, message: `节点「${node.label}」请至少填写 1 个客户端关键词` };
         }
@@ -8578,6 +9217,29 @@
         codeInput.type = 'text';
         codeInput.placeholder = 'CN, HK, TW, SG, JP';
         codeInput.value = (node.config.countries || []).join(', ');
+        const CHINA_PROVINCES = ['北京', '天津', '河北', '山西', '内蒙古', '辽宁', '吉林', '黑龙江', '上海', '江苏', '浙江', '安徽', '福建', '江西', '山东', '河南', '湖北', '湖南', '广东', '广西', '海南', '重庆', '四川', '贵州', '云南', '西藏', '陕西', '甘肃', '青海', '宁夏', '新疆'];
+        const provField = el('div', 'field');
+        const provHead = el('div', 'waf-province-head');
+        const provTitle = el('span', 'field-label', '中国大陆省份细分（可选）');
+        const provMeta = el('div', 'row-actions');
+        const provCount = el('span', 'badge', '');
+        const provClearBtn = el('button', 'btn btn-ghost btn-sm', '清空');
+        provClearBtn.type = 'button';
+        provMeta.append(provCount, provClearBtn);
+        provHead.append(provTitle, provMeta);
+        const provGrid = el('div', 'waf-province-grid');
+        const syncProvinces = () => {
+          const active = new Set(Array.isArray(node.config.provinces) ? node.config.provinces : []);
+          provGrid.querySelectorAll('.chip-toggle').forEach((b) => b.classList.toggle('active', active.has(b.dataset.prov)));
+          provCount.textContent = active.size ? `已选 ${active.size} 省` : '全中国';
+          provClearBtn.hidden = active.size === 0;
+        };
+        const pruneProvincesIfNoCN = () => {
+          if (!(node.config.countries || []).includes('CN') && Array.isArray(node.config.provinces) && node.config.provinces.length > 0) {
+            node.config.provinces = [];
+            syncProvinces();
+          }
+        };
         const syncChips = () => {
           const active = new Set(node.config.countries || []);
           chips.querySelectorAll('.chip-toggle').forEach((b) => b.classList.toggle('active', active.has(b.dataset.code)));
@@ -8590,6 +9252,7 @@
             if (cur.has(code)) cur.delete(code); else cur.add(code);
             node.config.countries = Array.from(cur);
             codeInput.value = node.config.countries.join(', ');
+            pruneProvincesIfNoCN();
             syncChips();
             syncNodeBody();
           });
@@ -8603,11 +9266,39 @@
         isoField.append(el('label', 'field-label', 'ISO 两位国家代码'));
         codeInput.addEventListener('input', (ev) => {
           node.config.countries = parseCountryCodesInput(ev.currentTarget.value);
+          pruneProvincesIfNoCN();
           syncChips();
           syncNodeBody();
         });
         isoField.append(codeInput);
         frag.append(isoField);
+
+        CHINA_PROVINCES.forEach((prov) => {
+          const btn = el('button', 'chip-toggle compact', prov);
+          btn.type = 'button';
+          btn.dataset.prov = prov;
+          btn.addEventListener('click', () => {
+            const cur = new Set(Array.isArray(node.config.provinces) ? node.config.provinces : []);
+            if (cur.has(prov)) cur.delete(prov); else cur.add(prov);
+            node.config.provinces = CHINA_PROVINCES.filter((p) => cur.has(p));
+            if (node.config.provinces.length > 0 && !(node.config.countries || []).includes('CN')) {
+              node.config.countries = [...new Set([...(node.config.countries || []), 'CN'])];
+              codeInput.value = node.config.countries.join(', ');
+              syncChips();
+            }
+            syncProvinces();
+            syncNodeBody();
+          });
+          provGrid.append(btn);
+        });
+        provClearBtn.addEventListener('click', () => {
+          node.config.provinces = [];
+          syncProvinces();
+          syncNodeBody();
+        });
+        syncProvinces();
+        provField.append(provHead, provGrid, el('span', 'field-hint', '勾选具体省份后，对中国大陆 IP 仅匹配所选省份；不选省份则匹配整个 CN。'));
+        frag.append(provField);
 
         const swWrap = el('div', 'toggle-list');
         const swRow = el('div', 'toggle-row');
@@ -8998,6 +9689,7 @@
           target_host: document.getElementById('waf-sim-host')?.value.trim() || '',
           client_ip: document.getElementById('waf-sim-ip').value.trim(),
           country_code: document.getElementById('waf-sim-country').value.trim().toUpperCase(),
+          region: document.getElementById('waf-sim-region')?.value.trim() || '',
           path: document.getElementById('waf-sim-path').value.trim() || '/',
           user_agent: document.getElementById('waf-sim-ua').value.trim(),
           client_name: document.getElementById('waf-sim-ua').value.trim()
@@ -9201,7 +9893,8 @@
   const RUNTIME_TOGGLES = [
     { id: 'runtime-public-proxy', field: 'allow_unsigned_targets', label: '通用开放反代模式' },
     { id: 'runtime-pass-ip', field: 'pass_client_ip', label: '透传客户端真实 IP' },
-    { id: 'runtime-disable-cache', field: 'disable_cache', label: '禁用上游响应缓存' }
+    { id: 'runtime-disable-cache', field: 'disable_cache', label: '禁用上游响应缓存' },
+    { id: 'runtime-image-cache-enabled', field: 'image_cache_enabled', label: 'Emby 封面边缘缓存' }
   ];
   let runtimeToggleBusy = false;
 
@@ -9219,7 +9912,12 @@
       max_concurrent_requests: Number(config.max_concurrent_requests ?? 256),
       max_concurrent_per_ip: Number(config.max_concurrent_per_ip ?? 64),
       max_download_mbps_per_ip: Number(config.max_download_mbps_per_ip ?? 0),
-      upstream_ip_mode: String(config.upstream_ip_mode || 'auto')
+      upstream_ip_mode: String(config.upstream_ip_mode || 'auto'),
+      image_cache_enabled: Boolean(config.image_cache_enabled),
+      image_cache_max_mb: Number(config.image_cache_max_mb ?? 256),
+      image_cache_ttl_seconds: Number(config.image_cache_ttl_seconds ?? 86400),
+      redirect_mode: String(config.redirect_mode || 'proxy'),
+      redirect_rules: String(config.redirect_rules || '')
     };
   }
 
@@ -9272,8 +9970,35 @@
     document.getElementById('runtime-ip-speed-limit').value = String(config.max_download_mbps_per_ip ?? 0);
     const ipModeSel = document.getElementById('runtime-upstream-ip-mode');
     if (ipModeSel) ipModeSel.value = config.upstream_ip_mode || 'auto';
+    const icEnabled = document.getElementById('runtime-image-cache-enabled');
+    if (icEnabled) icEnabled.checked = Boolean(config.image_cache_enabled);
+    const icMB = document.getElementById('runtime-image-cache-mb');
+    if (icMB) icMB.value = String(config.image_cache_max_mb || 256);
+    const icTTL = document.getElementById('runtime-image-cache-ttl-hours');
+    if (icTTL) icTTL.value = String(Math.max(1, Math.round(Number(config.image_cache_ttl_seconds || 86400) / 3600)));
+    const redirMode = document.getElementById('runtime-redirect-mode');
+    if (redirMode) redirMode.value = config.redirect_mode || 'proxy';
+    const redirRules = document.getElementById('runtime-redirect-rules');
+    if (redirRules) redirRules.value = String(config.redirect_rules || '').split(/[\n,]+/).map((s) => s.trim()).filter(Boolean).join('\n');
     setRuntimeTogglesDisabled(false);
     updateRuntimeConfigStatus(config);
+  }
+
+  function renderImageCacheStats(stats) {
+    const badge = document.getElementById('runtime-image-cache-badge');
+    if (!badge || !stats) return;
+    if (!stats.enabled) {
+      badge.className = 'badge';
+      badge.textContent = '缓存未启用';
+      badge.removeAttribute('title');
+      return;
+    }
+    const total = (stats.hits || 0) + (stats.misses || 0);
+    const pct = total > 0 ? Math.round((stats.hits * 100) / total) : 0;
+    const outSaved = Number(stats.saved_outbound_bytes || 0);
+    badge.className = 'badge badge-emerald';
+    badge.textContent = `${formatNumber(stats.entries || 0)} 张 · ${formatBytes(stats.used_bytes || 0)} · 命中 ${pct}% (省回源 ${formatBytes(stats.saved_bytes || 0)}${outSaved > 0 ? ` · 304 省下行 ${formatBytes(outSaved)}` : ''})`;
+    badge.title = `命中 ${formatNumber(stats.hits || 0)} 次（含 304 零下行 ${formatNumber(stats.not_modified_hits || 0)} 次）· 未命中 ${formatNumber(stats.misses || 0)} 次`;
   }
 
   async function toggleRuntimeFeature(input, field, label) {
@@ -9298,6 +10023,10 @@
         if (el) el.checked = Boolean(saved[key]);
       });
       updateRuntimeConfigStatus(saved);
+      if (field === 'image_cache_enabled') {
+        api('/_admin/api/cache/stats').then(renderImageCacheStats).catch(() => {});
+        window.setTimeout(() => api('/_admin/api/cache/stats').then(renderImageCacheStats).catch(() => {}), 2000);
+      }
       if (row) {
         row.classList.remove('is-saving');
         row.classList.add('is-applied');
@@ -9314,10 +10043,19 @@
     }
   }
 
-  async function refreshRuntimeConfig() { renderRuntimeConfig(await api('/_admin/api/runtime-config')); }
+  async function refreshRuntimeConfig() {
+    const [cfg, cacheStats] = await Promise.all([
+      api('/_admin/api/runtime-config'),
+      api('/_admin/api/cache/stats').catch(() => null)
+    ]);
+    renderRuntimeConfig(cfg);
+    if (cacheStats) renderImageCacheStats(cacheStats);
+  }
 
   function runtimeConfigPayload() {
     const allowed = document.getElementById('runtime-allowed-upstreams').value.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean).join(',');
+    const redirRules = (document.getElementById('runtime-redirect-rules')?.value || '').split(/[\n,]+/).map((s) => s.trim()).filter(Boolean).join('\n');
+    const ttlHours = Math.max(1, Math.min(168, Number(document.getElementById('runtime-image-cache-ttl-hours')?.value || 24)));
     return {
       default_upstream: document.getElementById('runtime-default-upstream').value.trim(),
       allowed_upstreams: allowed,
@@ -9331,7 +10069,12 @@
       max_concurrent_requests: Number(document.getElementById('runtime-global-limit').value),
       max_concurrent_per_ip: Number(document.getElementById('runtime-ip-limit').value),
       max_download_mbps_per_ip: Number(document.getElementById('runtime-ip-speed-limit').value),
-      upstream_ip_mode: document.getElementById('runtime-upstream-ip-mode')?.value || 'auto'
+      upstream_ip_mode: document.getElementById('runtime-upstream-ip-mode')?.value || 'auto',
+      image_cache_enabled: Boolean(document.getElementById('runtime-image-cache-enabled')?.checked),
+      image_cache_max_mb: Math.max(16, Math.min(4096, Number(document.getElementById('runtime-image-cache-mb')?.value || 256))),
+      image_cache_ttl_seconds: ttlHours * 3600,
+      redirect_mode: document.getElementById('runtime-redirect-mode')?.value || 'proxy',
+      redirect_rules: redirRules
     };
   }
 
@@ -9606,19 +10349,54 @@
     refreshIcons();
   }
 
+  function renderCloudflareZones(zones, fallbackRoot = '') {
+    const listEl = document.getElementById('cf-zones-list');
+    const metaEl = document.getElementById('cf-zones-meta');
+    const list = Array.isArray(zones) ? zones.filter((z) => z && (z.name || z.id)) : [];
+    if (!list.length && fallbackRoot) {
+      list.push({ id: '', name: fallbackRoot, status: 'active' });
+    }
+    if (metaEl) {
+      metaEl.textContent = list.length
+        ? `已自动识别 ${list.length} 个 Cloudflare 区域，添加域名时自动按后缀匹配，无需手动填写根域名或 Zone ID`
+        : '尚未识别到 Cloudflare 区域，请填写 API Token 后点击「测试连通并识别区域」或保存配置';
+    }
+    if (!listEl) return;
+    if (!list.length) {
+      listEl.replaceChildren(el('span', 'field-hint', '暂无已识别的区域'));
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    list.forEach((z) => {
+      const pill = el('div', 'smart-provider-pill');
+      const st = String(z.status || 'active').toLowerCase();
+      pill.append(
+        el('span', `badge ${st === 'active' ? 'badge-emerald' : ''}`, st === 'active' ? '正常' : (z.status || '未知')),
+        el('strong', 'mono', z.name || '—')
+      );
+      if (z.id) {
+        pill.append(el('small', '', `${String(z.id).slice(0, 10)}…`));
+        pill.title = `Zone: ${z.name} · ID: ${z.id} · Status: ${z.status || 'active'}`;
+      }
+      frag.append(pill);
+    });
+    listEl.replaceChildren(frag);
+  }
+
   function renderCloudflareDNS(settings) {
-    state.cloudflareDNS = settings || { enabled: false, token_set: false, zone_id: '', root_domain: '', proxied: false, ttl: 60, failover_groups: [] };
+    state.cloudflareDNS = settings || { enabled: false, token_set: false, zone_id: '', root_domain: '', cached_zones: [], proxied: false, ttl: 60, failover_groups: [] };
     state.cloudflareFailoverDraft = (state.cloudflareDNS.failover_groups || []).map((g) => ({
       ...g,
       node_ids: Array.isArray(g.node_ids) ? [...g.node_ids] : []
     }));
+    if (Array.isArray(state.cloudflareDNS.cached_zones)) {
+      state.domainsCFZones = state.cloudflareDNS.cached_zones;
+    }
     document.getElementById('cf-dns-enabled').checked = Boolean(state.cloudflareDNS.enabled);
     document.getElementById('cf-dns-token').value = '';
     document.getElementById('cf-dns-token-status').textContent = state.cloudflareDNS.token_set
       ? 'Cloudflare API Token 已加密保存，留空将保持原 Token 不变'
       : '尚未配置 API Token，保存时使用 AES-256-GCM 加密存储';
-    document.getElementById('cf-dns-root-domain').value = state.cloudflareDNS.root_domain || '';
-    document.getElementById('cf-dns-zone-id').value = state.cloudflareDNS.zone_id || '';
     document.getElementById('cf-dns-ttl').value = String(state.cloudflareDNS.ttl || 60);
     document.getElementById('cf-dns-proxied').checked = Boolean(state.cloudflareDNS.proxied);
 
@@ -9637,6 +10415,7 @@
         syncMeta.textContent = '尚未执行过 DNS 同步';
       }
     }
+    renderCloudflareZones(state.cloudflareDNS.cached_zones, state.cloudflareDNS.root_domain);
     renderFailoverGroupsList();
     refreshIcons();
   }
@@ -9656,8 +10435,6 @@
     const payload = {
       enabled: document.getElementById('cf-dns-enabled').checked,
       api_token: document.getElementById('cf-dns-token').value.trim(),
-      root_domain: document.getElementById('cf-dns-root-domain').value.trim(),
-      zone_id: document.getElementById('cf-dns-zone-id').value.trim(),
       ttl: Number(document.getElementById('cf-dns-ttl').value) || 60,
       proxied: document.getElementById('cf-dns-proxied').checked,
       failover_groups: (state.cloudflareFailoverDraft || []).map((g) => ({
@@ -9674,7 +10451,8 @@
       renderCloudflareDNS(saved);
       await Promise.all([refreshSmartDNSProfiles().catch(() => {}), refreshDomains().catch(() => {})]);
       if (state.view === 'dns') renderDNSHub();
-      toast('Cloudflare DNS 配置已保存');
+      const cnt = Array.isArray(saved.cached_zones) ? saved.cached_zones.length : 0;
+      toast(cnt ? `Cloudflare 配置已保存，已自动识别 ${cnt} 个区域` : 'Cloudflare DNS 配置已保存');
     } catch (failure) {
       errEl.textContent = failure.message || 'Cloudflare DNS 配置无效，请检查字段';
       errEl.hidden = false;
@@ -9689,15 +10467,18 @@
     button.disabled = true;
     try {
       const res = await api('/_admin/api/cloudflare-dns/test', jsonOptions('POST', {
-        api_token: document.getElementById('cf-dns-token').value.trim(),
-        root_domain: document.getElementById('cf-dns-root-domain').value.trim(),
-        zone_id: document.getElementById('cf-dns-zone-id').value.trim()
+        api_token: document.getElementById('cf-dns-token').value.trim()
       }));
-      if (res.zone_id) document.getElementById('cf-dns-zone-id').value = res.zone_id;
-      if (res.root_domain && !document.getElementById('cf-dns-root-domain').value.trim()) {
-        document.getElementById('cf-dns-root-domain').value = res.root_domain;
+      const zones = Array.isArray(res.zones) && res.zones.length
+        ? res.zones
+        : (res.root_domain ? [{ id: res.zone_id || '', name: res.root_domain, status: res.status || 'active' }] : []);
+      if (zones.length) {
+        state.domainsCFZones = zones;
+        if (state.cloudflareDNS) state.cloudflareDNS.cached_zones = zones;
       }
-      toast(`Cloudflare 连通正常：${res.root_domain} (${res.zone_id})`);
+      renderCloudflareZones(zones, res.root_domain);
+      const zoneNames = zones.map((z) => z.name).filter(Boolean).join(', ');
+      toast(`Cloudflare 连通正常：已识别 ${zones.length} 个区域（${zoneNames || res.root_domain}）`);
     } catch (failure) {
       errEl.textContent = failure.message || 'Cloudflare API 连通测试失败';
       errEl.hidden = false;
@@ -9724,33 +10505,39 @@
     }
   }
 
-  function renderAxisNowDNS(settings, { preserveInputs = false } = {}) {
-    state.axisnowDNS = settings || { enabled: false, token_set: false, api_base: 'https://api.axisnow.io/client/v1', cached_providers: [] };
+  function renderAxisNowDNS(settings) {
+    state.axisnowDNS = settings || { enabled: false, accounts: [], cached_providers: [] };
     const s = state.axisnowDNS;
+    const accounts = Array.isArray(s.accounts) ? s.accounts : [];
+    state.domainsAxisNowAccounts = accounts;
+    if (Array.isArray(s.cached_providers)) state.domainsAxisNowProviders = s.cached_providers;
+
     const enEl = document.getElementById('axisnow-dns-enabled');
-    if (enEl && !preserveInputs) enEl.checked = Boolean(s.enabled);
-    const tokEl = document.getElementById('axisnow-dns-token');
-    if (tokEl && !preserveInputs) tokEl.value = '';
-    const tokSt = document.getElementById('axisnow-dns-token-status');
-    if (tokSt) {
-      tokSt.textContent = s.token_set
-        ? 'AxisNow API Token 已加密保存，留空将保持原 Token 不变'
-        : '尚未配置 API Token，保存时使用 AES-256-GCM 加密存储';
-    }
-    const baseEl = document.getElementById('axisnow-api-base');
-    if (baseEl && !preserveInputs) baseEl.value = s.api_base || 'https://api.axisnow.io/client/v1';
+    if (enEl) enEl.checked = Boolean(s.enabled);
+
+    const enabledAccounts = accounts.filter((a) => a.enabled && a.token_set);
+    const totalUsed = enabledAccounts.reduce((acc, a) => acc + Math.max(Number(a.local_routing_count) || 0, Number(a.remote_routing_count) || 0), 0);
+    const totalMax = enabledAccounts.reduce((acc, a) => acc + Math.max(1, Number(a.max_routing_domains) || 5), 0);
 
     const statusBadge = document.getElementById('axisnow-dns-status');
     if (statusBadge) {
-      statusBadge.className = `badge ${s.enabled ? (s.last_error ? 'badge-amber' : 'badge-emerald') : ''}`;
-      statusBadge.innerHTML = `<i data-lucide="waypoints"></i>${s.enabled ? (s.last_error ? '同步异常' : '智能 DNS 已启用') : '未启用'}`;
+      const hasErr = Boolean(s.last_error) || accounts.some((a) => a.enabled && a.last_error);
+      const isReady = Boolean(s.enabled && enabledAccounts.length > 0);
+      statusBadge.className = `badge ${isReady ? (hasErr ? 'badge-amber' : 'badge-emerald') : ''}`;
+      statusBadge.innerHTML = `<i data-lucide="waypoints"></i>${isReady ? (hasErr ? '部分异常' : `已启用 · ${enabledAccounts.length} 账户`) : (s.enabled ? '待添加账户' : '未启用')}`;
     }
-    const tokenMeta = document.getElementById('axisnow-token-meta');
-    if (tokenMeta) {
-      tokenMeta.textContent = s.token_name
-        ? `令牌：${s.token_name}${s.tenant_uuid ? ` · 租户 ${s.tenant_uuid.slice(0, 8)}…` : ''}`
-        : (s.token_set ? '已保存 Token，点击「测试连通」刷新调度域列表' : '尚未验证连通');
+
+    const poolSummary = document.getElementById('axisnow-pool-summary');
+    if (poolSummary) {
+      if (!accounts.length) {
+        poolSummary.className = 'badge';
+        poolSummary.textContent = '暂未添加账户';
+      } else {
+        poolSummary.className = `badge ${totalUsed >= totalMax && totalMax > 0 ? 'badge-amber' : 'badge-emerald'}`;
+        poolSummary.textContent = `共 ${accounts.length} 个账户（${enabledAccounts.length} 个启用）· 配额已用 ${totalUsed} / ${totalMax}`;
+      }
     }
+
     const syncMeta = document.getElementById('axisnow-dns-sync-meta');
     if (syncMeta) {
       if (s.last_error) syncMeta.textContent = `最近异常：${s.last_error}`;
@@ -9758,33 +10545,103 @@
       else syncMeta.textContent = '尚未执行过智能 DNS 同步';
     }
 
-    const choices = buildAxisNowProviderChoices(s.cached_providers);
-    const sel = document.getElementById('axisnow-provider-select');
-    if (sel) {
-      const frag = document.createDocumentFragment();
-      if (!choices.length) {
-        const emptyOpt = document.createElement('option');
-        emptyOpt.value = '';
-        emptyOpt.textContent = '尚未拉取，请填写 Token 并点击下方「测试连通并拉取调度域」';
-        frag.append(emptyOpt);
+    const listEl = document.getElementById('axisnow-accounts-list');
+    const emptyEl = document.getElementById('axisnow-accounts-empty');
+    if (listEl && emptyEl) {
+      if (!accounts.length) {
+        listEl.replaceChildren();
+        listEl.hidden = true;
+        emptyEl.hidden = false;
       } else {
-        choices.forEach((c) => {
-          const opt = document.createElement('option');
-          opt.value = c.key;
-          opt.textContent = c.label;
-          frag.append(opt);
+        listEl.hidden = false;
+        emptyEl.hidden = true;
+        const frag = document.createDocumentFragment();
+        accounts.forEach((acc) => {
+          const card = el('article', `axisnow-account-card${acc.enabled ? '' : ' is-disabled'}`);
+          const used = Math.max(Number(acc.local_routing_count) || 0, Number(acc.remote_routing_count) || 0);
+          const max = Math.max(1, Number(acc.max_routing_domains) || 5);
+          const quotaCls = used >= max ? 'badge-rose' : (used >= max - 1 && max > 1 ? 'badge-amber' : 'badge-emerald');
+
+          const head = el('div', 'axisnow-account-head');
+          const titleWrap = el('div', 'axisnow-account-title');
+          titleWrap.append(
+            el('strong', '', acc.name || acc.id),
+            el('span', `badge ${acc.enabled ? 'badge-emerald' : ''}`, acc.enabled ? '启用中' : '已停用')
+          );
+          const qBadge = el('span', `badge ${quotaCls}`, `已用 ${used} / ${max}`);
+          qBadge.title = `本控活跃路由域：${acc.local_routing_count || 0} · 远端总路由域：${acc.remote_routing_count || 0} · 上限：${max}`;
+          head.append(titleWrap, qBadge);
+
+          const meta = el('div', 'axisnow-account-meta');
+          const tokenParts = [];
+          if (acc.token_name) tokenParts.push(`令牌：${acc.token_name}`);
+          if (acc.tenant_uuid) tokenParts.push(`租户：${String(acc.tenant_uuid).slice(0, 8)}…`);
+          if (acc.api_base && acc.api_base !== 'https://api.axisnow.io/client/v1') tokenParts.push(acc.api_base);
+          if (tokenParts.length) meta.append(el('span', '', tokenParts.join(' · ')));
+
+          if (acc.default_zone_name || acc.default_provider_type) {
+            const defTxt = acc.default_zone_name
+              ? `默认调度域：${formatAxisNowProviderType(acc.default_provider_type)} · ${acc.default_zone_name}`
+              : `默认提供商：${formatAxisNowProviderType(acc.default_provider_type)}`;
+            meta.append(el('span', '', defTxt));
+          }
+          if (acc.last_error) {
+            const errLine = el('span', 'badge badge-rose', `最近异常：${acc.last_error}`);
+            errLine.title = acc.last_error;
+            meta.append(errLine);
+          }
+
+          const accChoices = buildAxisNowProviderChoices(acc.cached_providers);
+          if (accChoices.length) {
+            const pills = el('div', 'smart-provider-pills');
+            accChoices.slice(0, 6).forEach((c) => {
+              const p = el('span', 'smart-provider-pill');
+              p.append(
+                el('span', `badge ${c.provider_source === 'platform' ? 'badge-emerald' : 'badge-sky'}`, c.provider_source === 'platform' ? '托管' : '自有'),
+                el('small', '', c.zone_name || formatAxisNowProviderType(c.provider_type))
+              );
+              pills.append(p);
+            });
+            meta.append(pills);
+          }
+
+          const foot = el('div', 'axisnow-account-foot');
+          const acts = el('div', 'axisnow-account-actions');
+          const testBtn = el('button', 'btn btn-secondary btn-sm');
+          testBtn.type = 'button';
+          testBtn.innerHTML = '<i data-lucide="plug-zap"></i><span>测试并刷新</span>';
+          testBtn.addEventListener('click', () => testAxisNowAccount(acc, testBtn));
+
+          const editBtn = el('button', 'btn btn-secondary btn-sm');
+          editBtn.type = 'button';
+          editBtn.innerHTML = '<i data-lucide="sliders-horizontal"></i><span>编辑</span>';
+          editBtn.addEventListener('click', () => openAxisNowAccountDialog(acc));
+
+          const toggleBtn = el('button', 'btn btn-ghost btn-sm', acc.enabled ? '停用' : '启用');
+          toggleBtn.type = 'button';
+          toggleBtn.addEventListener('click', () => toggleAxisNowAccount(acc, toggleBtn));
+
+          const delBtn = el('button', 'icon-btn danger');
+          delBtn.type = 'button';
+          delBtn.title = '删除此账户';
+          delBtn.setAttribute('aria-label', '删除此账户');
+          delBtn.innerHTML = '<i data-lucide="trash-2"></i>';
+          delBtn.addEventListener('click', () => deleteAxisNowAccount(acc, delBtn));
+
+          acts.append(testBtn, editBtn, toggleBtn);
+          foot.append(acts, delBtn);
+          card.append(head, meta, foot);
+          frag.append(card);
         });
+        listEl.replaceChildren(frag);
       }
-      sel.replaceChildren(frag);
-      const curKey = s.default_provider_uuid ? `${s.default_provider_uuid}|${s.default_zone_uuid || ''}` : '';
-      if (choices.some((c) => c.key === curKey)) sel.value = curKey;
-      else if (choices.length) sel.value = choices[0].key;
     }
 
+    const choices = buildAxisNowProviderChoices(s.cached_providers);
     const preview = document.getElementById('axisnow-providers-preview');
     if (preview) {
       if (!choices.length) {
-        preview.replaceChildren(el('span', 'field-hint', '暂无已发现的托管调度域或自有 DNS 提供商。'));
+        preview.replaceChildren(el('span', 'field-hint', '添加 AxisNow 账户并验证后，将在此汇总所有可用托管调度域与自有 DNS 提供商。'));
       } else {
         const pFrag = document.createDocumentFragment();
         choices.forEach((c) => {
@@ -9809,6 +10666,184 @@
     refreshIcons();
   }
 
+  function openAxisNowAccountDialog(account = null) {
+    const dlg = document.getElementById('axisnow-account-dialog');
+    if (!dlg) return;
+    state.axisnowAccountEditingID = account ? account.id : null;
+    document.getElementById('an-acc-dialog-title').textContent = account ? `编辑 AxisNow 账户 · ${account.name}` : '添加 AxisNow 账户';
+    document.getElementById('an-acc-dialog-subtitle').textContent = account
+      ? '可调整名称、调度域上限或默认调度域；API Token 留空表示保持不变'
+      : '填入 API Token 后将自动验证连通并拉取可用调度域与当前已用配额';
+    document.getElementById('an-acc-name').value = account ? (account.name || '') : '';
+    document.getElementById('an-acc-max').value = String(account?.max_routing_domains || 5);
+    document.getElementById('an-acc-token').value = '';
+    document.getElementById('an-acc-token').required = !account;
+    document.getElementById('an-acc-token-hint').textContent = account
+      ? 'Token 已加密保存，留空将保持原 Token 不变'
+      : '保存时使用 AES-256-GCM 加密存储并自动校验权限';
+    document.getElementById('an-acc-enabled').checked = account ? Boolean(account.enabled) : true;
+    document.getElementById('an-acc-api-base').value = account?.api_base || 'https://api.axisnow.io/client/v1';
+    document.getElementById('an-acc-adv-fold').open = Boolean(account?.api_base && account.api_base !== 'https://api.axisnow.io/client/v1');
+
+    const provWrap = document.getElementById('an-acc-provider-wrap');
+    const provSel = document.getElementById('an-acc-provider');
+    const choices = buildAxisNowProviderChoices(account?.cached_providers);
+    if (provWrap && provSel) {
+      if (account && choices.length) {
+        const frag = document.createDocumentFragment();
+        choices.forEach((c) => {
+          const opt = document.createElement('option');
+          opt.value = c.key;
+          opt.textContent = c.label;
+          frag.append(opt);
+        });
+        provSel.replaceChildren(frag);
+        const curKey = account.default_provider_uuid ? `${account.default_provider_uuid}|${account.default_zone_uuid || ''}` : '';
+        provSel.value = choices.some((c) => c.key === curKey) ? curKey : choices[0].key;
+        provWrap.hidden = false;
+      } else {
+        provSel.replaceChildren();
+        provWrap.hidden = true;
+      }
+    }
+    document.getElementById('an-acc-error').hidden = true;
+    closeActiveCustomSelect(false);
+    enhanceAllCustomSelects(dlg);
+    refreshIcons();
+    dlg.showModal();
+  }
+
+  async function saveAxisNowAccount(e) {
+    e.preventDefault();
+    const dlg = document.getElementById('axisnow-account-dialog');
+    const errEl = document.getElementById('an-acc-error');
+    const submit = document.getElementById('an-acc-submit');
+    if (!dlg || !errEl) return;
+    errEl.hidden = true;
+
+    const editingID = state.axisnowAccountEditingID;
+    const token = (document.getElementById('an-acc-token')?.value || '').trim();
+    if (!editingID && !token) {
+      showFormError(errEl, '请填写 AxisNow API Token');
+      document.getElementById('an-acc-token')?.focus();
+      return;
+    }
+
+    const apiBase = (document.getElementById('an-acc-api-base')?.value || '').trim();
+    if (apiBase) {
+      try {
+        const parsedBase = new URL(apiBase);
+        if (!['http:', 'https:'].includes(parsedBase.protocol) || !parsedBase.hostname) {
+          throw new Error('invalid');
+        }
+      } catch {
+        const advFold = document.getElementById('an-acc-adv-fold');
+        if (advFold) advFold.open = true;
+        showFormError(errEl, 'AxisNow API 基地址格式无效，例如：https://api.axisnow.io/client/v1');
+        document.getElementById('an-acc-api-base')?.focus();
+        return;
+      }
+    }
+
+    const payload = {
+      name: (document.getElementById('an-acc-name')?.value || '').trim(),
+      max_routing_domains: Math.max(1, Math.min(500, Number(document.getElementById('an-acc-max')?.value) || 5)),
+      enabled: Boolean(document.getElementById('an-acc-enabled')?.checked),
+      api_base: apiBase
+    };
+    if (token) payload.token = token;
+
+    if (editingID) {
+      const editingAcc = (state.domainsAxisNowAccounts || []).find((a) => a.id === editingID);
+      const provKey = document.getElementById('an-acc-provider')?.value || '';
+      const choices = buildAxisNowProviderChoices(editingAcc?.cached_providers);
+      const picked = choices.find((c) => c.key === provKey);
+      if (picked) {
+        payload.default_provider_uuid = picked.provider_uuid;
+        payload.default_provider_source = picked.provider_source;
+        payload.default_provider_type = picked.provider_type;
+        payload.default_zone_uuid = picked.zone_uuid;
+        payload.default_zone_name = picked.zone_name;
+        payload.default_zone_plan = picked.zone_plan;
+      }
+    }
+
+    submit.disabled = true;
+    try {
+      const res = editingID
+        ? await api(`/_admin/api/axisnow-dns/accounts/${encodeURIComponent(editingID)}`, jsonOptions('PUT', payload))
+        : await api('/_admin/api/axisnow-dns/accounts', jsonOptions('POST', payload));
+      dlg.close();
+      if (res.settings) renderAxisNowDNS(res.settings);
+      else await refreshAxisNowDNS();
+      await Promise.all([ensureAxisNowMetadata(false).catch(() => {}), refreshSmartDNSProfiles().catch(() => {}), refreshDomains().catch(() => {})]);
+      if (state.view === 'dns') renderDNSHub();
+      toast(editingID ? `账户「${res.account?.name || payload.name}」已更新` : `已添加账户「${res.account?.name || ''}」并验证连通`);
+    } catch (failure) {
+      showFormError(errEl, failure.message || '保存 AxisNow 账户失败');
+    } finally {
+      submit.disabled = false;
+    }
+  }
+
+  async function testAxisNowAccount(acc, button) {
+    const errEl = document.getElementById('axisnow-dns-error');
+    if (errEl) errEl.hidden = true;
+    button.disabled = true;
+    try {
+      const res = await api(`/_admin/api/axisnow-dns/accounts/${encodeURIComponent(acc.id)}/test`, jsonOptions('POST', {}));
+      if (res.settings) renderAxisNowDNS(res.settings);
+      await ensureAxisNowMetadata(true);
+      if (state.axisnowDNS) renderAxisNowDNS(state.axisnowDNS);
+      await Promise.all([refreshSmartDNSProfiles().catch(() => {}), refreshDomains().catch(() => {})]);
+      const provCount = buildAxisNowProviderChoices(res.test?.providers).length;
+      toast(`账户「${acc.name}」连通正常：${provCount} 个可用调度域，远端已用 ${res.test?.remote_routing_count ?? 0}/${acc.max_routing_domains || 5}`);
+    } catch (failure) {
+      if (errEl) {
+        errEl.textContent = failure.message || `账户「${acc.name}」连通测试失败`;
+        errEl.hidden = false;
+      } else {
+        toast(failure.message || '连通测试失败', 'error');
+      }
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function toggleAxisNowAccount(acc, button) {
+    button.disabled = true;
+    try {
+      const res = await api(`/_admin/api/axisnow-dns/accounts/${encodeURIComponent(acc.id)}`, jsonOptions('PUT', { enabled: !acc.enabled }));
+      if (res.settings) renderAxisNowDNS(res.settings);
+      await Promise.all([refreshSmartDNSProfiles().catch(() => {}), refreshDomains().catch(() => {})]);
+      if (state.view === 'dns') renderDNSHub();
+      toast(acc.enabled ? `已停用 AxisNow 账户「${acc.name}」` : `已启用 AxisNow 账户「${acc.name}」`);
+    } catch (failure) {
+      toast(failure.message || '切换账户状态失败', 'error');
+      button.disabled = false;
+    }
+  }
+
+  async function deleteAxisNowAccount(acc, button) {
+    const confirmed = await confirmAction({
+      title: `删除 AxisNow 账户「${acc.name}」`,
+      message: '删除后该账户 API Token 将从主控移除，且无法再用于自动分配或同步。确认删除？',
+      confirmLabel: '确认删除', icon: 'trash-2', danger: true
+    });
+    if (!confirmed) return;
+    button.disabled = true;
+    try {
+      const res = await api(`/_admin/api/axisnow-dns/accounts/${encodeURIComponent(acc.id)}`, { method: 'DELETE' });
+      if (res.settings) renderAxisNowDNS(res.settings);
+      await Promise.all([refreshSmartDNSProfiles().catch(() => {}), refreshDomains().catch(() => {})]);
+      if (state.view === 'dns') renderDNSHub();
+      toast(`已删除 AxisNow 账户「${acc.name}」`);
+    } catch (failure) {
+      button.disabled = false;
+      toast(failure.message || '删除账户失败', 'error');
+    }
+  }
+
   async function refreshAxisNowDNS() {
     const [settings] = await Promise.all([
       api('/_admin/api/axisnow-dns'),
@@ -9822,22 +10857,8 @@
     const errEl = document.getElementById('axisnow-dns-error');
     const submit = document.getElementById('axisnow-dns-submit');
     errEl.hidden = true;
-    const choices = buildAxisNowProviderChoices(state.axisnowDNS?.cached_providers);
-    const pickedKey = document.getElementById('axisnow-provider-select')?.value || '';
-    const picked = choices.find((c) => c.key === pickedKey);
     const payload = {
-      enabled: Boolean(document.getElementById('axisnow-dns-enabled')?.checked),
-      token: (document.getElementById('axisnow-dns-token')?.value || '').trim(),
-      api_base: (document.getElementById('axisnow-api-base')?.value || '').trim(),
-      default_provider_uuid: picked?.provider_uuid || state.axisnowDNS?.default_provider_uuid || '',
-      default_provider_source: picked?.provider_source || state.axisnowDNS?.default_provider_source || 'platform',
-      default_provider_type: picked?.provider_type || state.axisnowDNS?.default_provider_type || '',
-      default_zone_uuid: picked?.zone_uuid || state.axisnowDNS?.default_zone_uuid || '',
-      default_zone_name: picked?.zone_name || state.axisnowDNS?.default_zone_name || '',
-      default_zone_plan: picked?.zone_plan || state.axisnowDNS?.default_zone_plan || '',
-      token_name: state.axisnowDNS?.token_name || '',
-      tenant_uuid: state.axisnowDNS?.tenant_uuid || '',
-      cached_providers: state.axisnowDNS?.cached_providers || []
+      enabled: Boolean(document.getElementById('axisnow-dns-enabled')?.checked)
     };
     submit.disabled = true;
     try {
@@ -9845,40 +10866,12 @@
       renderAxisNowDNS(saved);
       await Promise.all([refreshSmartDNSProfiles().catch(() => {}), refreshDomains().catch(() => {})]);
       if (state.view === 'dns') renderDNSHub();
-      toast('AxisNow 智能 DNS 配置已保存');
+      toast('AxisNow 智能 DNS 启用状态已保存');
     } catch (failure) {
       errEl.textContent = failure.message || 'AxisNow 智能 DNS 保存失败';
       errEl.hidden = false;
     } finally {
       submit.disabled = false;
-    }
-  }
-
-  async function testAxisNowDNS(button) {
-    const errEl = document.getElementById('axisnow-dns-error');
-    errEl.hidden = true;
-    button.disabled = true;
-    try {
-      const res = await api('/_admin/api/axisnow-dns/test', jsonOptions('POST', {
-        token: (document.getElementById('axisnow-dns-token')?.value || '').trim(),
-        api_base: (document.getElementById('axisnow-api-base')?.value || '').trim()
-      }));
-      state.axisnowDNS = {
-        ...(state.axisnowDNS || {}),
-        token_name: res.token_name || '',
-        tenant_uuid: res.tenant_uuid || '',
-        cached_providers: Array.isArray(res.providers) ? res.providers : []
-      };
-      renderAxisNowDNS(state.axisnowDNS, { preserveInputs: true });
-      await ensureAxisNowMetadata(true);
-      renderAxisNowDNS(state.axisnowDNS, { preserveInputs: true });
-      const choices = buildAxisNowProviderChoices(res.providers);
-      toast(`AxisNow 连通成功（令牌：${res.token_name || 'OK'}），已拉取 ${choices.length} 个可用调度域`);
-    } catch (failure) {
-      errEl.textContent = failure.message || 'AxisNow API 连通测试失败，请检查令牌权限或网络';
-      errEl.hidden = false;
-    } finally {
-      button.disabled = false;
     }
   }
 
@@ -10275,6 +11268,10 @@
         state.lastPolicyRefresh = now;
         await refreshWAFRules();
       }
+      if (state.view === 'settings' && state.settingsSection === 'settings-runtime' && now - state.lastImageCacheRefresh >= 4000) {
+        state.lastImageCacheRefresh = now;
+        api('/_admin/api/cache/stats').then(renderImageCacheStats).catch(() => {});
+      }
     } catch { /* dashboard handles auth */ } finally { state.liveRefreshing = false; }
   }
 
@@ -10365,7 +11362,10 @@
       }).catch(() => toast('DNS 与分流数据加载失败', 'error'));
     }
     if (view === 'targets' && state.snapshot) renderTargets(state.snapshot.targets);
-    if (view === 'watching') refreshWatching().catch(() => toast('播放状态加载失败', 'error'));
+    if (view === 'watching') {
+      syncSegmented(document.getElementById('watching-account-periods'));
+      refreshWatching().catch(() => toast('播放状态加载失败', 'error'));
+    }
     if (view === 'connections') refreshConnections().catch(() => toast('实时连接加载失败', 'error'));
     if (view === 'emby-health') {
       refreshEmbyHealth().catch(() => toast('Emby 探针加载失败', 'error'));
@@ -10927,6 +11927,7 @@
       try {
         const saved = await api('/_admin/api/runtime-config', jsonOptions('PUT', payload));
         renderRuntimeConfig(saved);
+        api('/_admin/api/cache/stats').then(renderImageCacheStats).catch(() => {});
         if (saved.restart_pending) {
           toast('配置已保存，服务正在重启…', 'info');
           await waitForRuntimeRestart();
@@ -10942,6 +11943,44 @@
         submit.disabled = false;
         setRuntimeTogglesDisabled(false);
       }
+    });
+
+    document.getElementById('runtime-image-cache-purge')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        await api('/_admin/api/cache/purge', jsonOptions('POST', {}));
+        toast('已向全部节点下发清空 Emby 封面缓存指令');
+        const stats = await api('/_admin/api/cache/stats').catch(() => null);
+        if (stats) renderImageCacheStats(stats);
+      } catch {
+        toast('清空缓存失败', 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    document.getElementById('runtime-redirect-preset-pan')?.addEventListener('click', () => {
+      const ta = document.getElementById('runtime-redirect-rules');
+      if (!ta) return;
+      const presets = ['*.115cdn.net', '*.aliyundrive.net', '*.alipan.com', '*.quark.cn', '*.ctfile.com'];
+      const cur = ta.value.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
+      const merged = Array.from(new Set([...cur, ...presets]));
+      ta.value = merged.join('\n');
+    });
+
+    document.getElementById('watching-account-periods')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-account-period]');
+      if (!btn) return;
+      const p = btn.dataset.accountPeriod || '7d';
+      state.watchingAccountPeriod = p;
+      document.querySelectorAll('#watching-account-periods button[data-account-period]').forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', String(active));
+      });
+      syncSegmented(document.getElementById('watching-account-periods'));
+      refreshWatching().catch(() => {});
     });
 
     document.getElementById('branding-avatar-file').addEventListener('change', (e) => selectBrandingFile(e.currentTarget));
@@ -11112,7 +12151,8 @@
     });
     document.getElementById('watching-search')?.addEventListener('input', (e) => {
       state.watchingQuery = e.currentTarget.value;
-      renderWatching({ summary: state.watchingSummary, active: state.watchingActive, history: state.watchingHistory });
+      renderWatching({ summary: state.watchingSummary, active: state.watchingActive, history: state.watchingHistory, bans: state.watchingBans });
+      renderWatchingAccounts({ accounts: state.watchingAccounts });
     });
     document.getElementById('node-scope-select').addEventListener('change', (e) => {
       state.nodeScope = e.currentTarget.value;
@@ -11233,6 +12273,22 @@
     document.getElementById('dns-empty-cn3-btn')?.addEventListener('click', () => openDNSProfileDrawer({ preset: 'cn3' }));
     document.getElementById('dns-empty-geo-btn')?.addEventListener('click', () => openDNSProfileDrawer({ preset: 'geo' }));
     document.getElementById('dns-profile-form')?.addEventListener('submit', saveDNSProfile);
+    document.getElementById('dns-prof-account')?.addEventListener('change', (ev) => {
+      if (!state.dnsProfileDraft) return;
+      const nextAccID = ev.currentTarget.value || '';
+      state.dnsProfileDraft.account_id = nextAccID;
+      const avail = buildAxisNowProviderChoices(getAxisNowProvidersForAccountID(nextAccID));
+      const curKey = state.dnsProfileDraft.provider_uuid ? `${state.dnsProfileDraft.provider_uuid}|${state.dnsProfileDraft.zone_uuid || ''}` : '';
+      if (curKey && !avail.some((c) => c.key === curKey)) {
+        state.dnsProfileDraft.provider_uuid = '';
+        state.dnsProfileDraft.provider_source = 'platform';
+        state.dnsProfileDraft.provider_type = avail[0]?.provider_type || state.domainsAxisNowProviderType || 'alibaba-cloud';
+        state.dnsProfileDraft.zone_uuid = '';
+        state.dnsProfileDraft.zone_name = '';
+        state.dnsProfileDraft.zone_plan = '';
+      }
+      renderDNSProfileEditor();
+    });
     document.getElementById('dns-prof-provider')?.addEventListener('change', (ev) => {
       if (!state.dnsProfileDraft) return;
       const val = ev.currentTarget.value;
@@ -11244,7 +12300,8 @@
         state.dnsProfileDraft.zone_name = '';
         state.dnsProfileDraft.zone_plan = '';
       } else {
-        const picked = buildAxisNowProviderChoices(state.domainsAxisNowProviders).find((c) => c.key === val);
+        const avail = buildAxisNowProviderChoices(getAxisNowProvidersForAccountID(state.dnsProfileDraft.account_id));
+        const picked = avail.find((c) => c.key === val);
         if (picked) {
           state.dnsProfileDraft.provider_uuid = picked.provider_uuid;
           state.dnsProfileDraft.provider_source = picked.provider_source;
@@ -11305,7 +12362,7 @@
     document.getElementById('dns-bind-submit')?.addEventListener('click', saveDNSBindDomains);
     document.getElementById('domains-search')?.addEventListener('input', (e) => {
       state.domainsQuery = e.currentTarget.value;
-      renderDomains({ domains: state.domainsData, summary: state.domainsSummary, cf_enabled: state.domainsCFEnabled, cf_root_domain: state.domainsCFRoot });
+      renderDomains({ domains: state.domainsData, summary: state.domainsSummary, cf_enabled: state.domainsCFEnabled, cf_root_domain: state.domainsCFRoot, cf_zones: state.domainsCFZones });
     });
     document.querySelectorAll('#domains-filter button').forEach((btn) => btn.addEventListener('click', () => {
       state.domainsFilter = btn.dataset.domainFilter;
@@ -11315,7 +12372,7 @@
         b.setAttribute('aria-pressed', String(active));
       });
       syncSegmented(document.getElementById('domains-filter'));
-      renderDomains({ domains: state.domainsData, summary: state.domainsSummary, cf_enabled: state.domainsCFEnabled, cf_root_domain: state.domainsCFRoot });
+      renderDomains({ domains: state.domainsData, summary: state.domainsSummary, cf_enabled: state.domainsCFEnabled, cf_root_domain: state.domainsCFRoot, cf_zones: state.domainsCFZones });
     }));
     document.getElementById('domain-form')?.addEventListener('submit', saveEdgeDomain);
     document.getElementById('domain-form')?.addEventListener('keydown', (e) => {
@@ -11332,6 +12389,13 @@
       }
     });
     document.getElementById('domain-host')?.addEventListener('input', updateDomainHostPreview);
+    document.querySelectorAll('input[name="domain-proxy-mode"]').forEach((radio) => {
+      radio.addEventListener('change', () => syncDomainProxyModeUI({ autoAdjustPublicVisible: true }));
+    });
+    document.getElementById('domain-standard-upstream')?.addEventListener('input', updateDomainHostPreview);
+    document.getElementById('domain-public-visible')?.addEventListener('change', () => {
+      state.domainPublicVisibleTouched = true;
+    });
     document.querySelectorAll('#domain-wizard-steps .domain-wizard-tab').forEach((btn) => {
       btn.addEventListener('click', () => setDomainWizardStep(Number(btn.dataset.domainStep)));
     });
@@ -11374,16 +12438,22 @@
       renderDomainNodePicker();
     });
 
-    // AxisNow Smart DNS Events
+    // AxisNow Smart DNS Multi-Account Events
     document.getElementById('axisnow-dns-form')?.addEventListener('submit', saveAxisNowDNS);
-    document.getElementById('axisnow-dns-test-btn')?.addEventListener('click', (e) => testAxisNowDNS(e.currentTarget));
+    document.getElementById('axisnow-add-account-btn')?.addEventListener('click', () => openAxisNowAccountDialog(null));
+    const anAccDlg = document.getElementById('axisnow-account-dialog');
+    document.getElementById('an-acc-close')?.addEventListener('click', () => anAccDlg?.close());
+    document.getElementById('an-acc-cancel')?.addEventListener('click', () => anAccDlg?.close());
+    anAccDlg?.addEventListener('click', (e) => { if (e.target === anAccDlg) anAccDlg.close(); });
+    anAccDlg?.addEventListener('close', () => closeActiveCustomSelect(false));
+    document.getElementById('axisnow-account-form')?.addEventListener('submit', saveAxisNowAccount);
     document.getElementById('axisnow-dns-sync-btn')?.addEventListener('click', (e) => syncAxisNowDNSNow(e.currentTarget));
     document.getElementById('axisnow-meta-refresh-btn')?.addEventListener('click', async (e) => {
       const btn = e.currentTarget;
       btn.disabled = true;
       try {
         const meta = await ensureAxisNowMetadata(true);
-        renderAxisNowDNS(state.axisnowDNS, { preserveInputs: true });
+        renderAxisNowDNS(state.axisnowDNS);
         toast(meta?.source === 'live' ? '已刷新 AxisNow 最新线路字典' : '已加载内置常用线路字典（连通 AxisNow 后将同步全量）');
       } finally {
         btn.disabled = false;
@@ -11452,6 +12522,14 @@
     document.querySelectorAll('[data-command-view]').forEach((b) => b.addEventListener('click', () => switchView(b.dataset.commandView)));
     document.querySelectorAll('[data-command-action]').forEach((b) => b.addEventListener('click', () => runCommandAction(b.dataset.commandAction)));
     document.getElementById('command-dialog').addEventListener('click', (e) => { if (e.target === e.currentTarget) closeCommandPalette(); });
+
+    document.getElementById('watching-add-ban-btn')?.addEventListener('click', () => openBanUserDialog({}));
+    const banDlg = document.getElementById('ban-user-dialog');
+    document.getElementById('ban-dialog-close')?.addEventListener('click', () => banDlg?.close());
+    document.getElementById('ban-dialog-cancel')?.addEventListener('click', () => banDlg?.close());
+    banDlg?.addEventListener('click', (e) => { if (e.target === banDlg) banDlg.close(); });
+    document.querySelectorAll('input[name="ban-scope"]').forEach((r) => r.addEventListener('change', syncBanScopeUI));
+    document.getElementById('ban-user-form')?.addEventListener('submit', submitBanUser);
 
     document.getElementById('confirm-cancel').addEventListener('click', () => settleConfirmation(false));
     document.getElementById('confirm-accept').addEventListener('click', () => settleConfirmation(true));

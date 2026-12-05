@@ -37,6 +37,10 @@ func (a *adminServer) handlePlaybacks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.store.EnrichPlaybackLocations(r.Context(), active, history)
+	bans, _ := a.store.ListPlaybackUserBans(r.Context())
+	if bans == nil {
+		bans = []playbackUserBanRecord{}
+	}
 	if a.store != nil {
 		if servers, healthErr := a.store.EmbyHealthTargetLabels(r.Context()); healthErr == nil && len(servers) > 0 {
 			labels := buildEmbyHealthLabels(servers)
@@ -48,6 +52,13 @@ func (a *adminServer) handlePlaybacks(w http.ResponseWriter, r *http.Request) {
 			for i := range history {
 				if lbl := matchEmbyHealthLabel(history[i].UpstreamHost, "", labels); lbl != nil {
 					history[i].EmbyServerName = lbl.serverName
+				}
+			}
+			for i := range bans {
+				if bans[i].UpstreamHost != "" && bans[i].UpstreamHost != "*" && bans[i].EmbyServerName == "" {
+					if lbl := matchEmbyHealthLabel(bans[i].UpstreamHost, "", labels); lbl != nil {
+						bans[i].EmbyServerName = lbl.serverName
+					}
 				}
 			}
 		}
@@ -71,6 +82,7 @@ func (a *adminServer) handlePlaybacks(w http.ResponseWriter, r *http.Request) {
 		},
 		"active":     active,
 		"history":    history,
+		"bans":       bans,
 		"updated_at": time.Now().Unix(),
 	})
 }
@@ -386,7 +398,7 @@ func (a *adminServer) handleBackupItem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		safety, err := a.gateway.backups.Restore(r.Context(), name)
-		if err != nil || a.gateway.reloadProxyPolicyReplacingQuota(r.Context()) != nil {
+		if err != nil || a.gateway.reloadProxyPolicyReplacingQuotaQuiet(r.Context()) != nil {
 			detail := "restore failed"
 			if err != nil {
 				detail = err.Error()
@@ -397,6 +409,8 @@ func (a *adminServer) handleBackupItem(w http.ResponseWriter, r *http.Request) {
 		}
 		a.gateway.publicPortal.Store(a.store.LoadPublicPortalEnabled(r.Context()))
 		a.gateway.reloadWAFRules(r.Context())
+		a.gateway.reloadPlaybackUserBans(r.Context())
+		a.gateway.notifyClusterConfigChanged("")
 		invalidateBrandAvatarCache(a.store)
 		if a.gateway.cloudflare != nil {
 			a.gateway.cloudflare.clearSyncCache()
@@ -459,3 +473,284 @@ func safeCSVCell(value string) string {
 }
 
 func integerCell(value int64) string { return strconv.FormatInt(value, 10) }
+
+func (a *adminServer) handlePlaybackAccounts(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		a.methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
+	period := strings.TrimSpace(r.URL.Query().Get("period"))
+	switch period {
+	case "", "7d":
+		period = "7d"
+	case "24h", "30d", "all":
+	default:
+		a.writeError(w, http.StatusBadRequest, "period must be 24h, 7d, 30d, or all")
+		return
+	}
+	var localActive []playbackSessionSnapshot
+	if a.gateway.playback != nil {
+		localActive = a.gateway.playback.Snapshot()
+	}
+	active := localActive
+	if a.gateway.cluster != nil {
+		active = a.gateway.cluster.AggregatePlaybacks(r.Context(), localActive, nodeID)
+	}
+	if a.store != nil {
+		a.store.EnrichPlaybackLocations(r.Context(), active, nil)
+	}
+	accounts, err := a.store.AccountWatchStats(r.Context(), period, nodeID, active, 50)
+	if err != nil {
+		a.writeError(w, http.StatusInternalServerError, "account stats unavailable")
+		return
+	}
+	if a.store != nil {
+		if servers, healthErr := a.store.EmbyHealthTargetLabels(r.Context()); healthErr == nil && len(servers) > 0 {
+			labels := buildEmbyHealthLabels(servers)
+			for i := range accounts {
+				if accounts[i].LastUpstreamHost != "" {
+					if lbl := matchEmbyHealthLabel(accounts[i].LastUpstreamHost, "", labels); lbl != nil {
+						accounts[i].LastEmbyServerName = lbl.serverName
+					}
+				}
+			}
+		}
+	}
+	a.writeJSON(w, http.StatusOK, map[string]any{
+		"period":     period,
+		"accounts":   accounts,
+		"updated_at": time.Now().Unix(),
+	})
+}
+
+func (a *adminServer) enrichBanServerNames(r *http.Request, bans []playbackUserBanRecord) {
+	if a == nil || a.store == nil || len(bans) == 0 {
+		return
+	}
+	servers, err := a.store.EmbyHealthTargetLabels(r.Context())
+	if err != nil || len(servers) == 0 {
+		return
+	}
+	labels := buildEmbyHealthLabels(servers)
+	for i := range bans {
+		if bans[i].UpstreamHost != "" && bans[i].UpstreamHost != "*" && bans[i].EmbyServerName == "" {
+			if lbl := matchEmbyHealthLabel(bans[i].UpstreamHost, "", labels); lbl != nil {
+				bans[i].EmbyServerName = lbl.serverName
+			}
+		}
+	}
+}
+
+func (a *adminServer) handlePlaybackUserBans(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		bans, err := a.store.ListPlaybackUserBans(r.Context())
+		if err != nil {
+			a.writeError(w, http.StatusInternalServerError, "failed to load playback bans")
+			return
+		}
+		a.enrichBanServerNames(r, bans)
+		a.writeJSON(w, http.StatusOK, map[string]any{"bans": bans})
+	case http.MethodPost:
+		if !sameOriginRequest(r) {
+			a.writeError(w, http.StatusForbidden, "same-origin request required")
+			return
+		}
+		var req struct {
+			UserName       string `json:"user_name"`
+			UpstreamHost   string `json:"upstream_host"`
+			EmbyServerName string `json:"emby_server_name"`
+			Reason         string `json:"reason"`
+		}
+		if err := decodeAdminJSON(w, r, &req); err != nil {
+			a.writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		userName := strings.TrimSpace(req.UserName)
+		if userName == "" {
+			a.writeError(w, http.StatusBadRequest, "user_name is required")
+			return
+		}
+		host := normalizeBanUpstreamHost(req.UpstreamHost)
+		serverName := strings.TrimSpace(req.EmbyServerName)
+		if serverName == "" && host != "*" && a.store != nil {
+			if servers, sErr := a.store.EmbyHealthTargetLabels(r.Context()); sErr == nil && len(servers) > 0 {
+				if lbl := matchEmbyHealthLabel(host, "", buildEmbyHealthLabels(servers)); lbl != nil {
+					serverName = lbl.serverName
+				}
+			}
+		}
+
+		var uids, devs, toks []string
+		if a.gateway != nil && a.gateway.playback != nil {
+			u1, d1, t1 := a.gateway.playback.CollectUserIdentifiers(userName, host)
+			uids = append(uids, u1...)
+			devs = append(devs, d1...)
+			toks = append(toks, t1...)
+		}
+		var allActive []playbackSessionSnapshot
+		if a.gateway != nil && a.gateway.playback != nil {
+			allActive = a.gateway.playback.Snapshot()
+		}
+		if a.gateway != nil && a.gateway.cluster != nil {
+			allActive = a.gateway.cluster.AggregatePlaybacks(r.Context(), allActive, "")
+		}
+		for _, pb := range allActive {
+			if !strings.EqualFold(strings.TrimSpace(pb.UserName), userName) {
+				continue
+			}
+			if host != "*" && !samePlaybackHost(host, pb.UpstreamHost) {
+				continue
+			}
+			if pb.UserID != "" {
+				uids = append(uids, pb.UserID)
+			}
+			if pb.DeviceID != "" {
+				devs = append(devs, pb.DeviceID)
+			}
+			if pb.TokenHash != "" {
+				toks = append(toks, pb.TokenHash)
+			}
+		}
+		if a.store != nil {
+			devs = append(devs, a.store.CollectHistoryDeviceIDsForUser(r.Context(), userName, host)...)
+		}
+
+		saved, err := a.store.UpsertPlaybackUserBan(r.Context(), playbackUserBanRecord{
+			UserName:       userName,
+			UpstreamHost:   host,
+			EmbyServerName: serverName,
+			Reason:         req.Reason,
+			UserIDs:        uids,
+			DeviceIDs:      devs,
+			TokenHashes:    toks,
+		})
+		if err != nil {
+			a.auditRequest(r, "playback.ban_user", userName, err.Error(), false)
+			a.writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		terminated := 0
+		if a.gateway != nil {
+			terminated += a.gateway.reloadPlaybackUserBans(r.Context())
+			if a.gateway.cluster != nil {
+				terminated += a.gateway.cluster.TerminateUserSessionsOnHost(r.Context(), saved.UserName, saved.UpstreamHost)
+			}
+			a.gateway.notifyClusterConfigChanged("")
+		}
+		a.auditRequest(r, "playback.ban_user", saved.UserName, fmt.Sprintf("host=%s id=%s terminated=%d", saved.UpstreamHost, saved.ID, terminated), true)
+		single := []playbackUserBanRecord{saved}
+		a.enrichBanServerNames(r, single)
+		a.writeJSON(w, http.StatusCreated, map[string]any{"ban": single[0], "terminated": terminated})
+	default:
+		a.methodNotAllowed(w, http.MethodGet+", "+http.MethodPost)
+	}
+}
+
+func (a *adminServer) handlePlaybackUserBanDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		a.methodNotAllowed(w, http.MethodDelete)
+		return
+	}
+	if !sameOriginRequest(r) {
+		a.writeError(w, http.StatusForbidden, "same-origin request required")
+		return
+	}
+	banID := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/_admin/api/playbacks/bans/"))
+	if banID == "" || strings.Contains(banID, "/") || len(banID) > 48 {
+		a.writeError(w, http.StatusBadRequest, "invalid ban id")
+		return
+	}
+	existing, err := a.store.GetPlaybackUserBan(r.Context(), banID)
+	if err != nil {
+		if strings.Contains(err.Error(), "no rows") {
+			a.writeError(w, http.StatusNotFound, "playback ban not found")
+			return
+		}
+		a.writeError(w, http.StatusInternalServerError, "failed to load playback ban")
+		return
+	}
+	if err := a.store.DeletePlaybackUserBan(r.Context(), banID); err != nil {
+		a.writeError(w, http.StatusInternalServerError, "failed to delete playback ban")
+		return
+	}
+	if a.gateway != nil {
+		a.gateway.reloadPlaybackUserBans(r.Context())
+		a.gateway.notifyClusterConfigChanged("")
+	}
+	a.auditRequest(r, "playback.unban_user", existing.UserName, fmt.Sprintf("host=%s id=%s", existing.UpstreamHost, banID), true)
+	a.writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (a *adminServer) handlePlaybackTerminateUser(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		a.methodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if !sameOriginRequest(r) {
+		a.writeError(w, http.StatusForbidden, "same-origin request required")
+		return
+	}
+	var req struct {
+		UserName string `json:"user_name"`
+	}
+	if err := decodeAdminJSON(w, r, &req); err != nil {
+		a.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	userName := strings.TrimSpace(req.UserName)
+	if userName == "" {
+		a.writeError(w, http.StatusBadRequest, "user_name is required")
+		return
+	}
+	terminated := 0
+	if a.gateway.playback != nil {
+		for _, pb := range a.gateway.playback.Snapshot() {
+			if strings.EqualFold(strings.TrimSpace(pb.UserName), userName) {
+				a.gateway.terminatePlaybackSession(pb.SessionKey, pb.FlowID)
+				terminated++
+			}
+		}
+	}
+	if a.gateway.cluster != nil {
+		terminated += a.gateway.cluster.TerminateUserSessions(r.Context(), userName)
+	}
+	a.auditRequest(r, "playback.terminate_user", userName, fmt.Sprintf("sessions=%d", terminated), true)
+	a.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "terminated": terminated})
+}
+
+func (a *adminServer) handleImageCacheStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		a.methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	var stats imageCacheStats
+	if a.gateway.imageCache != nil {
+		stats = a.gateway.imageCache.Stats()
+	}
+	if a.gateway.cluster != nil {
+		stats = a.gateway.cluster.AggregateImageCache(stats, a.gateway.runtime.View(false).ImageCacheEnabled)
+	}
+	a.writeJSON(w, http.StatusOK, stats)
+}
+
+func (a *adminServer) handleImageCachePurge(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		a.methodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if !sameOriginRequest(r) {
+		a.writeError(w, http.StatusForbidden, "same-origin request required")
+		return
+	}
+	purged := 0
+	if a.gateway.imageCache != nil {
+		purged = a.gateway.imageCache.Purge()
+	}
+	if a.gateway.cluster != nil {
+		purged += a.gateway.cluster.PurgeAllImageCaches()
+	}
+	a.auditRequest(r, "cache.purge", "emby-images", fmt.Sprintf("local_entries=%d", purged), true)
+	a.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "purged": purged})
+}
